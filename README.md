@@ -1,79 +1,62 @@
 # SHISEIDO BEAUTY COMPANION — #CantikGakHarusSama
 
-A responsive, static web-app prototype for a playful beauty discovery experience. It is an **independent campaign concept**, not an official Shiseido website or a production Shiseido service.
+A responsive, browser-based campaign prototype for Vintage Girls. This is an independent concept, not an official Shiseido website or production service.
 
-## What changed in this revision
+## What this revision changes
 
-- **Multi-menu experience:** Home, Avatar Studio, Fortune Quiz, Lookbook, Palette Lab, Product Cabinet and Beauty Passport.
-- **Name-first onboarding:** the visitor enters a name/nickname, meets the 3D avatar studio, then chooses Skin Rituals, Makeup Playground or the full journey.
-- **A deeper adaptive quiz:** routine, texture, skin preferences, environment, sun-care habits, makeup mood, finish, colour story, self-expression and beauty-culture values. Skin-care-only and makeup-only paths skip irrelevant question groups.
-- **Fortune-teller reveal:** animated question cards and a flip-to-reveal Beauty Signature. Results are playful style reflections, not diagnoses or beauty rankings.
-- **Gamification:** XP, quest progress and unlockable badges.
-- **3D avatar handoff:** a genuine VRM humanoid can be created in the open-source VRM Avatar Maker and returned to the app through a browser `postMessage` handoff. The app previews the model using Three.js / three-vrm, including the rigged model's supported motion and spring bones.
-- **Colour laboratory:** adjustable hue, saturation, lightness and alpha, plus hue rotation, random palettes and locally saved colour stories.
-- **Personal product suggestions:** transparent, deterministic tag matching from quiz preferences. No AI, face scan, diagnosis, automated shade matching or ingredient-safety assessment.
-- **Share outputs:** a locally generated PNG passport card and an optional short animated WebM video (where supported by the browser).
-- **Local persistence:** the profile, quiz progress, palettes, XP, badges and saved products use `localStorage`; the VRM file uses IndexedDB. No login or app backend is required.
+- **One guided pipeline:** name → age range → city/region (optional) → daily activity → in-page 3D avatar creator → skincare preferences → makeup preferences → completion.
+- **No separate avatar tab, window or popup:** the avatar editor is part of the same application view. There is no external avatar-maker handoff.
+- **Cute, lightweight 3D character:** the avatar is procedurally assembled from low-poly Three.js primitives. The base model is not a downloaded GLB/VRM asset. It is intentionally small, adjustable and animated with idle bobbing, a subtle arm motion and blinking.
+- **Mouldable customisation:** face width, head size, body proportions and eye size, plus skin/hair/eye/outfit/lip/blush colours, hairstyle, glasses and earrings.
+- **Skincare and makeup as separate saved journeys:** each is a one-question-at-a-time flow. Completed answers can be revisited and changed from the permanent menu.
+- **Persistent, stable navigation:** fixed-height header and horizontal menu, with responsive layouts from phones and tablets through desktop and large TV/4K screens.
+- **Bahasa Indonesia by default**, with an English switch.
+- **Light and dark themes**, gradient surfaces, animated transitions and a compact gamification layer (XP, badges and progress).
+- **Palette Studio:** hue, saturation, lightness and alpha controls, with saved palettes.
+- **Product Cabinet:** 14 Shiseido catalogue entries with real product-packshot image URLs and image-source links. Product data is a retailer snapshot, not live inventory; photos are not represented as brand-approved campaign assets.
+- **Shareable outputs:** local PNG Beauty Passport and optional short WebM video where supported by the browser.
+- **Local-first saving:** profile, quiz responses, avatar settings, palette, badges and saved products live in localStorage. No login or backend is required.
 
 ## Run locally
 
-Use a local HTTP server rather than opening `index.html` as a `file://` URL. Pop-ups, module imports and the 3D avatar handoff need a secure browser origin.
+Use a local HTTP server (not `file://`):
 
 ```bash
 cd beauty-companion-prototype
 python -m http.server 8000
 ```
 
-Open <http://localhost:8000> in a current Chromium-based browser or Firefox. Allow pop-ups for the site when opening the Avatar Studio.
+Open <http://localhost:8000> in a modern browser. Three.js is loaded from jsDelivr, and product photos are loaded from their linked image hosts, so those features require an internet connection. If Three.js cannot load, the rest of the application remains available and the avatar editor displays a fallback message.
 
 ## Deploy to GitHub Pages
 
-1. Create a GitHub repository.
-2. Upload the **contents** of this folder to the repository root (make sure `index.html`, `app.js` and `products.js` are at the root).
+1. Create a repository.
+2. Upload the **contents** of this folder to the repository root. `index.html`, `app.js`, `products.js` and `.nojekyll` should be at the root.
 3. Open **Settings → Pages**.
 4. Choose **Deploy from a branch**, then select `main` and `/(root)`.
-5. Save and open the published HTTPS URL shown by GitHub.
+5. Save and use the HTTPS URL provided by GitHub Pages.
 
-Updates require a commit/push to the publishing branch. The browser refreshes after GitHub Pages finishes deploying the new commit.
+Updates require a commit/push to the publishing branch. The page is public when deployed as a public GitHub Pages site; do not add secrets or personal data to the repository.
 
-## 3D avatar creator and licensing
+## Local data and privacy
 
-The prototype uses [VRM Avatar Maker](https://github.com/ffunch/vrm-avatar-maker) by `ffunch` as the separate avatar-authoring tool. The repository describes its code as MIT-licensed and its MakeHuman community avatar parts as CC0/public domain (see the project's `LICENSE` and `ASSETS.md`). The avatar creator exports VRM 1.0 and can hand a model to a host website via `postMessage`; this prototype uses that browser handoff and stores the received `.vrm` file locally.
+- No account, backend or cloud sync.
+- No face photo upload, camera access, facial recognition or photo-based analysis.
+- Skin tone is only used to colour the manually customised avatar. It is not scored or used to rank beauty or match products.
+- All answers are self-reported preferences. Product matching is deterministic and non-clinical; it is not a skin diagnosis, shade recommendation or ingredient-safety assessment.
+- Browser storage is device/browser-specific. Clearing site data removes the profile and saved preferences.
 
-- Live editor: <https://avatars.somanyrooms.com/editor/>
-- Source: <https://github.com/ffunch/vrm-avatar-maker>
-- Handoff documentation: <https://github.com/ffunch/vrm-avatar-maker/blob/main/docs/handoff.md>
-- Asset credits: <https://github.com/ffunch/vrm-avatar-maker/blob/main/ASSETS.md>
-- 3D rendering dependencies: Three.js and `@pixiv/three-vrm` are loaded from jsDelivr via the import map in `index.html`.
+## Product photography
 
-**Important privacy distinction:** Beauty Companion does not ask for, request or process face photos. The separate avatar maker has an optional photo-based beta feature of its own; visitors should skip it and use the manual sliders, preset parts and customisation controls. The popup editor is a separate service/site, so read its own privacy and licensing information before public deployment.
+Product names, retailer price snapshots and packshot links are in `products.js`. Each card credits the image source. Some photos are from Shiseido regional websites and some from third-party retailers. They are hotlinked rather than bundled; URLs may change or block hotlinking. Confirm product variants, prices, stock and image-use permissions before public/commercial use. Obtain brand approval for any Shiseido campaign use.
 
-## Product catalogue and photography
+## Technical notes
 
-The catalogue in `products.js` contains 14 Shiseido skincare and makeup entries. Product names and Indonesian retailer prices were checked against the [Sephora Indonesia Shiseido listing](https://www.sephora.co.id/brands/shiseido) on **12 December 2026**. The values are a retailer snapshot, not live inventory, official Shiseido pricing or a guarantee of availability.
-
-The catalogue uses real product-packshot image files rather than generated placeholders. Each card links to its image source; some photos come from official Shiseido regional websites and others from independent retailers/marketplaces. These remote image files are hotlinked and are not bundled into this repository. **They are not represented as Shiseido-approved campaign assets.** Get brand approval and image-use permission before public or commercial campaign use. Retail product pages and image URLs may change, block hotlinking or disappear.
-
-## Data and technical notes
-
-- Static front end: plain HTML, CSS and JavaScript modules.
-- No backend, analytics endpoint, account system, or AI model call.
-- Profile / quiz / settings: browser `localStorage`.
-- Avatar binary: browser IndexedDB.
-- Avatar popup integration: only accepts messages from `https://avatars.somanyrooms.com` and the window it opened; the returned VRM is stored locally.
-- PNG: generated in-browser with Canvas.
-- Video: generated locally using `MediaRecorder` and Canvas capture, output format WebM (not MP4); capability depends on browser support.
-- Dependencies and product photography require an internet connection. The avatar authoring tool is a separate hosted site.
-- Clearing browser site data will remove this device's saved Beauty Companion profile and avatar. There is no cloud sync or recovery.
-
-## Prototype limitations / production checklist
-
-1. Test the VRM popup handoff, IndexedDB quota and WebM export on the intended mobile devices and browsers.
-2. Confirm product names, variants, prices and stock directly with the brand / authorised retailer before launch.
-3. Secure written permission for Shiseido product images, trademarks and any third-party imagery used in campaign materials.
-4. Review the external avatar maker, its data practices and dependency availability before embedding the experience in a brand-operated environment.
-5. Add formal accessibility testing (keyboard, screen reader, reduced motion), privacy notice, retention controls and analytics consent only if analytics are later introduced.
-6. Keep recommendations as non-clinical browsing suggestions. Do not present the questionnaire as dermatological assessment or as evidence that a product is safe for a particular condition/allergy.
+- Static HTML/CSS/JavaScript modules.
+- Three.js is the only 3D runtime dependency; no avatar-editor iframe, popup or new tab.
+- Avatar geometry is procedurally created from spheres and other low-poly primitives and rebuilt when customisation changes.
+- Theme, language, current pipeline step and completed sections are persisted locally.
+- PNG and WebM exports are generated in-browser; WebM availability depends on MediaRecorder support.
 
 ## Campaign identity
 

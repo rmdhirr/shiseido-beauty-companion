@@ -1,431 +1,547 @@
-let THREE=null, GLTFLoader=null, VRMLoaderPlugin=null, clock=null;
-try {
-  const [threeModule, loaderModule, vrmModule] = await Promise.all([
-    import('three'), import('three/addons/loaders/GLTFLoader.js'), import('@pixiv/three-vrm')
-  ]);
-  THREE=threeModule; GLTFLoader=loaderModule.GLTFLoader; VRMLoaderPlugin=vrmModule.VRMLoaderPlugin; clock=new THREE.Clock();
-} catch (error) {
-  console.warn('3D libraries could not be loaded. The rest of the companion remains available.', error);
-}
+let THREE = null;
+try { THREE = await import('three'); }
+catch (error) { console.warn('Three.js did not load; the editor will show its lightweight fallback.', error); }
 
 const main = document.getElementById('main');
-const navEl = document.getElementById('topNav');
-const xpEl = document.getElementById('topXp');
+const nav = document.getElementById('topNav');
 const toastEl = document.getElementById('toast');
 const CATALOGUE = window.BEAUTY_CATALOGUE || [];
-const MAKER_ORIGIN = 'https://avatars.somanyrooms.com';
-const STORAGE_KEY = 'shiseidoBeautyCompanion.v2';
-const DB_NAME = 'beauty-companion-local';
-const DB_STORE = 'assets';
-
-const defaults = {
-  name: '', onboarded: false, avatarSetupDone: false, journey: 'both', page: 'home', xp: 0,
-  answers: {}, quizDone: false, quizIndex: 0, avatarName: '', avatarSaved: false,
-  look: 'harmony', palette: {h: 18, s: 37, l: 56, a: 100}, palettes: [], savedProducts: [],
-  badges: [], visited: [], createdAt: new Date().toISOString()
+const STORAGE_KEY = 'shiseidoBeautyCompanion.v3';
+const OLD_KEY = 'shiseidoBeautyCompanion.v2';
+const DEFAULT_AVATAR = {
+  skin: '#b9785e', hair: '#35262d', eyes: '#4a3029', outfit: '#87546c', lip: '#a94e64', blush: '#ce777c',
+  hairStyle: 'bob', face: 1, head: 1, body: 1, eyesize: 1, makeup: 0.35, glasses: false, earrings: true
 };
+const DEFAULT_STATE = {
+  profile: { name: '', age: '', city: '', lifestyle: '' },
+  avatar: { ...DEFAULT_AVATAR },
+  skincare: { answers: {}, done: false },
+  makeup: { answers: {}, done: false },
+  pipelineStep: 0, completed: false, page: 'home', language: 'id', theme: 'light',
+  xp: 0, badges: [], savedProducts: [], palette: { h: 338, s: 38, l: 63, a: 100 }, palettes: [],
+  createdAt: new Date().toISOString()
+};
+function clone(x) { return JSON.parse(JSON.stringify(x)); }
+function loadState() {
+  try {
+    const current = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+    if (current) return mergeState(current);
+    const old = JSON.parse(localStorage.getItem(OLD_KEY) || 'null');
+    if (old) {
+      const migrated = clone(DEFAULT_STATE);
+      migrated.profile.name = old.name || '';
+      migrated.xp = Number(old.xp || 0);
+      migrated.language = old.language === 'en' ? 'en' : 'id';
+      migrated.theme = old.theme || 'light';
+      migrated.page = 'home';
+      return migrated;
+    }
+  } catch (e) { console.warn('Could not restore local profile.', e); }
+  return clone(DEFAULT_STATE);
+}
+function mergeState(raw) {
+  const s = clone(DEFAULT_STATE);
+  s.profile = { ...s.profile, ...(raw.profile || {}) };
+  s.avatar = { ...s.avatar, ...(raw.avatar || {}) };
+  s.skincare = { ...s.skincare, ...(raw.skincare || {}) };
+  s.makeup = { ...s.makeup, ...(raw.makeup || {}) };
+  for (const k of Object.keys(s)) if (!['profile','avatar','skincare','makeup'].includes(k) && raw[k] !== undefined) s[k] = raw[k];
+  if (!s.profile.name && raw.name) s.profile.name = raw.name;
+  return s;
+}
 let state = loadState();
-let quizIndex = Number(state.quizIndex || 0);
-let quizDraft = {...state.answers};
+let toastTimer = null;
+let quizKind = 'skincare';
+let quizIndex = 0;
+let quizReturnToPipeline = false;
+let bioIndex = 0;
+let bioEditing = false;
 let productFilter = 'all';
 let productSearch = '';
-let currentVRM = null;
-let savedAvatarFile = null;
-let scene = null, renderer = null, camera = null, avatarGroup = null;
-let renderLoop = null;
-let popupMaker = null;
-let toastTimer = null;
+let avatarRuntime = null;
+let avatarBuildQueued = false;
+let avatarBuildTimer = null;
 
-function loadState(){
-  try { return {...defaults, ...JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}')}; }
-  catch { return {...defaults}; }
+const TEXT = {
+  id: {
+    navHome:'Beranda', navProfile:'Profil', navAvatar:'Avatar', navSkin:'Skincare', navMakeup:'Makeup', navPalette:'Palet', navProducts:'Produk', navPassport:'Paspor',
+    save:'TERSIMPAN DI PERANGKAT INI', points:'POIN KECANTIKAN', footer:'KONSEP KAMPANYE INDEPENDEN · BUKAN SITUS RESMI SHISEIDO · #CantikGakHarusSama',
+    next:'Lanjut', back:'Kembali', skip:'Lewati dulu', saveContinue:'Simpan & lanjut', start:'Mulai perjalanan', complete:'Selesaikan perjalanan',
+    introEyebrow:'SHISEIDO BEAUTY COMPANION · #CantikGakHarusSama', introTitle:'Kecantikanmu.\nDengan caramu.', introCopy:'Perjalanan personal untuk mengenal preferensi skincare, bermain dengan makeup, warna, dan ekspresi diri. Tidak perlu menyerupai siapa pun.', privacy:'Tanpa login · Tersimpan di perangkat ini · Tanpa unggah wajah',
+    bioStep:'LANGKAH AWAL', nameTitle:'Kita mulai dari namamu.', nameCopy:'Nama atau panggilan yang ingin kami gunakan di Beauty Passport-mu?', nameLabel:'Nama / panggilan', namePlaceholder:'Contoh: Dira',
+    ageTitle:'Berapa usiamu?', ageCopy:'Kami menggunakan rentang usia untuk menyesuaikan konteks rekomendasi dan pengalaman. Bukan untuk menilai penampilan.', ageLabel:'Usia', agePlaceholder:'Pilih rentang usia',
+    cityTitle:'Kamu tinggal di mana?', cityCopy:'Kota atau wilayah membantu kami memahami konteks cuaca dan aktivitas. Pertanyaan ini boleh dilewati.', cityLabel:'Kota / wilayah (opsional)', cityPlaceholder:'Contoh: Bandung',
+    lifeTitle:'Seperti apa keseharianmu?', lifeCopy:'Pilih yang paling mendekati. Ini membantu menyesuaikan rutinitas dengan kehidupan nyata.', lifeLabel:'Aktivitas sehari-hari',
+    biodata:'Data dirimu', biodataCopy:'Kamu dapat mengubah data ini kapan saja. Hindari memasukkan informasi sensitif.',
+    avatarTitle:'Sekarang, buat teman digitalmu.', avatarCopy:'Bentuk wajah, ekspresi, rambut, aksesori, dan warna-warnanya. Model 3D dibuat langsung di halaman ini dan tersimpan di browser.', avatarHint:'Seret untuk memutar · scroll untuk zoom', avatarDone:'Simpan avatar & lanjut',
+    skinTitle:'Kenali kebutuhan kulitmu.', skinCopy:'Jawab satu per satu. Pilih berdasarkan pengalamanmu sendiri; ini bukan diagnosis kulit.', makeupTitle:'Sekarang, ceritakan gaya makeup-mu.', makeupCopy:'Tidak ada gaya yang lebih benar. Pilih yang terasa paling kamu.',
+    finishTitle:'Beauty Companion-mu siap!', finishCopy:'Profil, avatar, skincare, dan preferensi makeup sudah tersimpan di perangkat ini. Semua bagian bisa dibuka dan diubah lagi dari menu.',
+    homeTitle:'Selamat datang kembali, {name}.', homeCopy:'Perjalananmu tersimpan. Kamu bebas mengubah pilihan kapan saja — tidak ada jawaban yang mengikat.',
+    journeyProgress:'PROGRES PERJALANAN', stepProfile:'Data diri', stepAvatar:'Avatar 3D', stepSkin:'Profil skincare', stepMakeup:'Profil makeup', done:'Selesai', edit:'Ubah', open:'Buka', resume:'Lanjutkan langkah berikutnya',
+    profileTitle:'Profil kecantikanmu', profileCopy:'Data dasar dan pilihan yang kamu simpan. Kamu selalu bisa mengubahnya.',
+    avatarMenuTitle:'Avatar Studio', avatarMenuCopy:'Model 3D ringan dengan kontrol bentuk dan gaya. Semua perubahan tersimpan otomatis.',
+    skinMenuTitle:'Profil Skincare', skinMenuCopy:'Preferensi rutinitas dan kebutuhan kulit yang kamu pilih sendiri.', makeupMenuTitle:'Profil Makeup', makeupMenuCopy:'Preferensi finish, gaya, warna, dan area yang ingin kamu ekspresikan.',
+    paletteTitle:'Studio warna', paletteCopy:'Putar hue, ubah saturasi, terang-gelap, dan transparansi untuk membuat paletmu.', productTitle:'Product Cabinet', productCopy:'Katalog produk dengan foto produk asli dari sumber yang dicantumkan. Harga adalah snapshot retailer, bukan stok real-time.', passportTitle:'Beauty Passport', passportCopy:'Simpan dan bagikan potongan kecil dari perjalanan kecantikanmu.',
+    choose:'Pilih satu', chooseMany:'Pilih semua yang sesuai', saved:'Tersimpan', savePick:'Simpan pilihan', search:'Cari produk…', all:'Semua', skin:'Skincare', makeup:'Makeup', showProducts:'Lihat rekomendasi',
+    noAnswer:'Belum diisi', change:'Ubah jawaban', remove:'Hapus avatar', createCard:'Unduh kartu PNG', createVideo:'Buat video singkat', clear:'Hapus seluruh data lokal',
+    matchNote:'Kecocokan berdasarkan preferensi yang kamu pilih. Ini bukan diagnosis, shade matching otomatis, atau pemeriksaan keamanan bahan.', photoNote:'Foto produk berasal dari halaman Shiseido regional dan retailer pihak ketiga. Foto belum tentu merupakan materi kampanye yang disetujui Shiseido.', localNote:'Data profil, jawaban, palet, dan konfigurasi avatar tersimpan di browser ini. Tidak ada akun atau backend. Menghapus data situs akan menghapus simpanan ini.',
+    points:'Poin', earned:'Lencana', picks:'Produk tersimpan', hello:'Hai', startAgain:'Mulai lagi', selected:'Dipilih', maybeLater:'Nanti saja',
+    finishSkincare:'Simpan profil skincare', finishMakeup:'Simpan profil makeup', editSkincare:'Ubah profil skincare', editMakeup:'Ubah profil makeup',
+    questionOf:'Pertanyaan {n} dari {total}',
+    quizDone:'Preferensi berhasil disimpan.', avatarSaved:'Avatar disimpan di perangkat ini.', profileSaved:'Profil berhasil diperbarui.', copied:'Kartu siap dibagikan!',
+    chooseAge:'Pilih usia', age1:'18–24', age2:'25–34', age3:'35–44', age4:'45 atau lebih',
+    life1:'Banyak di dalam ruangan', life2:'Sering di luar ruangan', life3:'Campuran indoor & outdoor', life4:'Aktif bergerak / olahraga', life5:'Jadwal berubah-ubah',
+    hairBob:'Bob', hairLong:'Rambut panjang', hairPony:'Kuncir', hairCurly:'Keriting', hairBun:'Sanggul', hairHijab:'Hijab',
+    face:'Bentuk wajah', head:'Ukuran kepala', body:'Proporsi tubuh', eyesize:'Ukuran mata',
+    skinTone:'Warna kulit avatar', hairColor:'Warna rambut / hijab', eyeColor:'Warna mata', outfit:'Warna pakaian', lips:'Warna bibir', blush:'Warna blush',
+    shapeFace:'Bentuk & proporsi', styling:'Warna & gaya', stylingHint:'Pilih bentuk rambut, warna, dan aksesori. Pilihan warna kulit hanya untuk tampilan avatar — tidak masuk ke penilaian atau rekomendasi.',
+    editProfile:'Ubah biodata', dataOptional:'Opsional', noFace:'Tidak ada unggah foto, akses kamera, atau pemindaian wajah.',
+    dark:'Mode gelap', light:'Mode terang', bahasa:'Bahasa Indonesia', english:'English',
+    skinQ1:'Bagaimana biasanya kondisi kulitmu terasa?', skinQ1d:'Pilih kondisi yang paling sering kamu alami.', skinQ2:'Hal apa yang paling ingin kamu perhatikan?', skinQ2d:'Boleh pilih lebih dari satu. Ini preferensi pribadi, bukan diagnosis.', skinQ3:'Apa tujuan rutinitas yang paling penting?', skinQ3d:'Pilih satu prioritas untuk saat ini.', skinQ4:'Seberapa banyak waktu yang realistis untuk rutinitas?', skinQ4d:'Rutinitas yang konsisten harus cocok dengan waktumu.', skinQ5:'Seberapa sering kamu berada di bawah sinar matahari?', skinQ5d:'Jawaban ini membantu mengelompokkan kebutuhan eksplorasi sun-care.', skinQ6:'Tekstur produk seperti apa yang kamu sukai?', skinQ6d:'Pilih tekstur yang terasa nyaman bagimu.',
+    mkQ1:'Finish makeup seperti apa yang paling kamu suka?', mkQ1d:'Tidak ada finish yang wajib untuk semua orang.', mkQ2:'Gaya makeup mana yang paling dekat denganmu?', mkQ2d:'Kamu boleh bereksperimen dan mengubahnya nanti.', mkQ3:'Bagian mana yang paling suka kamu eksplorasi?', mkQ3d:'Pilih fokus yang paling menarik saat ini.', mkQ4:'Bagaimana kamu ingin bermain dengan warna?', mkQ4d:'Kontras dan harmoni sama-sama valid.', mkQ5:'Coverage seperti apa yang kamu sukai?', mkQ5d:'Pilih berdasarkan kenyamanan dan selera.', mkQ6:'Apa yang ingin kamu rasakan saat memakai makeup?', mkQ6d:'Pilih pengalaman, bukan standar penampilan.',
+    continueLabel:'Lanjutkan', backHome:'Kembali ke beranda', skincareIncomplete:'Lengkapi profil skincare untuk membuka rekomendasi yang lebih relevan.', makeupIncomplete:'Lengkapi preferensi makeup untuk melihat eksplorasi yang sesuai.',
+    concerns:'Fokus perhatian', doneLabel:'Sudah tersimpan', noProducts:'Belum ada produk tersimpan.', confirmClear:'Hapus semua profil dan simpanan dari browser ini? Tindakan ini tidak bisa dibatalkan.'
+  },
+  en: {
+    navHome:'Home', navProfile:'Profile', navAvatar:'Avatar', navSkin:'Skincare', navMakeup:'Makeup', navPalette:'Palette', navProducts:'Products', navPassport:'Passport',
+    save:'SAVED ON THIS DEVICE', points:'BEAUTY POINTS', footer:'INDEPENDENT CAMPAIGN CONCEPT · NOT AN OFFICIAL SHISEIDO WEBSITE · #CantikGakHarusSama',
+    next:'Continue', back:'Back', skip:'Skip for now', saveContinue:'Save & continue', start:'Start my journey', complete:'Complete journey',
+    introEyebrow:'SHISEIDO BEAUTY COMPANION · #CantikGakHarusSama', introTitle:'Your beauty.\nYour own way.', introCopy:'A personal journey to explore skincare preferences, play with makeup, colour and self-expression — without being told to look like anyone else.', privacy:'No login · Saved on this device · No face uploads',
+    bioStep:'LET’S GET STARTED', nameTitle:'Let’s start with your name.', nameCopy:'What name or nickname should appear on your Beauty Passport?', nameLabel:'Name / nickname', namePlaceholder:'e.g. Alex',
+    ageTitle:'How old are you?', ageCopy:'We use an age range to tailor context and the experience — never to rate appearance.', ageLabel:'Age range', agePlaceholder:'Choose an age range',
+    cityTitle:'Where are you based?', cityCopy:'Your city or region can help contextualise climate and daily activities. This question is optional.', cityLabel:'City / region (optional)', cityPlaceholder:'e.g. Jakarta',
+    lifeTitle:'What does a typical day look like?', lifeCopy:'Choose the closest fit. This helps us shape a routine around real life.', lifeLabel:'Daily activity',
+    biodata:'Your details', biodataCopy:'You can change these details at any time. Please avoid entering sensitive information.',
+    avatarTitle:'Now, create your digital companion.', avatarCopy:'Shape the face, expression, hair, accessories and colours. The 3D model is created right here and saved in your browser.', avatarHint:'Drag to rotate · scroll to zoom', avatarDone:'Save avatar & continue',
+    skinTitle:'Let’s get to know your skincare preferences.', skinCopy:'Answer one question at a time. Choose based on your own experience; this is not a skin diagnosis.', makeupTitle:'Now, tell us about your makeup style.', makeupCopy:'There is no one right look. Choose what feels most like you.',
+    finishTitle:'Your Beauty Companion is ready!', finishCopy:'Your profile, avatar, skincare and makeup preferences are saved on this device. You can revisit and change every section from the menu.',
+    homeTitle:'Welcome back, {name}.', homeCopy:'Your journey is saved. You can change your choices whenever you like — none of these answers are permanent.',
+    journeyProgress:'JOURNEY PROGRESS', stepProfile:'Your details', stepAvatar:'3D avatar', stepSkin:'Skincare profile', stepMakeup:'Makeup profile', done:'Done', edit:'Edit', open:'Open', resume:'Continue your journey',
+    profileTitle:'Your beauty profile', profileCopy:'Your basic details and saved preferences. You can change them whenever you like.',
+    avatarMenuTitle:'Avatar Studio', avatarMenuCopy:'A lightweight 3D model with shape and style controls. Changes are saved automatically.',
+    skinMenuTitle:'Skincare Profile', skinMenuCopy:'Your self-selected routine preferences and skin concerns.', makeupMenuTitle:'Makeup Profile', makeupMenuCopy:'Your preferred finishes, styles, colours and areas of expression.',
+    paletteTitle:'Colour Studio', paletteCopy:'Rotate hue, adjust saturation, lightness and transparency to build your palette.', productTitle:'Product Cabinet', productCopy:'A product catalogue with real packshots credited to their sources. Prices are retailer snapshots, not live stock.', passportTitle:'Beauty Passport', passportCopy:'Save and share a little snapshot of your beauty journey.',
+    choose:'Choose one', chooseMany:'Choose all that apply', saved:'Saved', savePick:'Save choice', search:'Search products…', all:'All', skin:'Skincare', makeup:'Makeup', showProducts:'See recommendations',
+    noAnswer:'Not answered', change:'Change answer', remove:'Remove avatar', createCard:'Download PNG card', createVideo:'Create short video', clear:'Clear all local data',
+    matchNote:'Matches are based on preferences you selected. This is not a diagnosis, automated shade matching or ingredient-safety assessment.', photoNote:'Product photos come from regional Shiseido pages and third-party retailers. They are not necessarily Shiseido-approved campaign assets.', localNote:'Your profile, answers, palettes and avatar settings are stored in this browser. There is no account or backend. Clearing site data will remove these saves.',
+    points:'Points', earned:'Badges', picks:'Saved products', hello:'Hello', startAgain:'Start again', selected:'Selected', maybeLater:'Later',
+    finishSkincare:'Save skincare profile', finishMakeup:'Save makeup profile', editSkincare:'Edit skincare profile', editMakeup:'Edit makeup profile',
+    questionOf:'Question {n} of {total}',
+    quizDone:'Your preferences have been saved.', avatarSaved:'Your avatar is saved on this device.', profileSaved:'Your profile has been updated.', copied:'Your card is ready!',
+    chooseAge:'Choose your age', age1:'18–24', age2:'25–34', age3:'35–44', age4:'45 or older',
+    life1:'Mostly indoors', life2:'Mostly outdoors', life3:'A mix of indoors & outdoors', life4:'Physically active / sports', life5:'A changing schedule',
+    hairBob:'Bob', hairLong:'Long hair', hairPony:'Ponytail', hairCurly:'Curly', hairBun:'Bun', hairHijab:'Hijab',
+    face:'Face shape', head:'Head size', body:'Body proportions', eyesize:'Eye size',
+    skinTone:'Avatar skin tone', hairColor:'Hair / hijab colour', eyeColor:'Eye colour', outfit:'Outfit colour', lips:'Lip colour', blush:'Blush colour',
+    shapeFace:'Shape & proportions', styling:'Colour & styling', stylingHint:'Choose a hairstyle, colours and accessories. Avatar skin colour is only for appearance — it is not used to score or recommend products.',
+    editProfile:'Edit details', dataOptional:'Optional', noFace:'No photo uploads, camera access or face scanning.',
+    dark:'Dark mode', light:'Light mode', bahasa:'Bahasa Indonesia', english:'English',
+    skinQ1:'How does your skin usually feel?', skinQ1d:'Choose what you experience most often.', skinQ2:'What would you most like to pay attention to?', skinQ2d:'Select more than one if needed. These are personal preferences, not a diagnosis.', skinQ3:'What is your top routine goal right now?', skinQ3d:'Choose one current priority.', skinQ4:'How much time can you realistically spend on a routine?', skinQ4d:'A routine you can keep is better than an unrealistic one.', skinQ5:'How often are you exposed to sunlight?', skinQ5d:'This helps organise sun-care exploration.', skinQ6:'Which product textures do you prefer?', skinQ6d:'Choose textures that feel comfortable to you.',
+    mkQ1:'Which makeup finish do you enjoy most?', mkQ1d:'There is no one finish everyone should wear.', mkQ2:'Which makeup style feels closest to you?', mkQ2d:'You can experiment and change this later.', mkQ3:'Which area do you most enjoy exploring?', mkQ3d:'Choose the area that interests you right now.', mkQ4:'How do you like to play with colour?', mkQ4d:'Contrast and harmony are equally valid.', mkQ5:'What coverage do you prefer?', mkQ5d:'Choose what feels comfortable to you.', mkQ6:'How do you want makeup to make you feel?', mkQ6d:'Choose an experience, not an appearance standard.',
+    continueLabel:'Continue', backHome:'Back to home', skincareIncomplete:'Complete your skincare profile for more relevant recommendations.', makeupIncomplete:'Complete your makeup preferences to explore relevant suggestions.',
+    concerns:'Areas of focus', doneLabel:'Saved', noProducts:'No saved products yet.', confirmClear:'Clear all profile data and saved items from this browser? This cannot be undone.'
+  }
+};
+const t = (key, vars={}) => {
+  let s = (TEXT[state.language] || TEXT.id)[key] ?? TEXT.en[key] ?? key;
+  for (const [k,v] of Object.entries(vars)) s = s.replaceAll(`{${k}}`, v);
+  return s;
+};
+function esc(value='') { return String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function persist() {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+  catch (e) { console.warn('Local save failed', e); toast('Storage is full. Consider removing large site data.'); }
+  updateChrome();
 }
-function persist(){
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  updateTopbar();
+function toast(message) {
+  toastEl.textContent = message; toastEl.classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2400);
 }
-function toast(message){
-  toastEl.textContent = message;
-  toastEl.classList.add('show');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(()=>toastEl.classList.remove('show'), 2700);
-}
-function esc(str=''){ return String(str).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-function money(n){ return new Intl.NumberFormat('id-ID',{style:'currency',currency:'IDR',maximumFractionDigits:0}).format(n); }
-function setPage(page){
-  state.page = page;
-  if(!state.visited.includes(page)) state.visited.push(page);
-  persist(); render();
-  window.scrollTo({top:0,behavior:'smooth'});
-}
-function addXP(amount, reason){
-  state.xp += amount;
-  const badgeMap = [
-    ['avatar','Muse Maker','🎭'],['quiz','Oracle Unlocked','🔮'],['palette','Colour Alchemist','🎨'],
-    ['products','Curious Collector','🪞'],['share','Storyteller','✦']
+function updateChrome() {
+  document.documentElement.lang = state.language;
+  document.documentElement.dataset.theme = state.theme;
+  document.getElementById('langToggle').textContent = state.language === 'id' ? 'ID ▾' : 'EN ▾';
+  document.getElementById('themeToggle').textContent = state.theme === 'dark' ? '☀' : '☾';
+  document.getElementById('themeToggle').title = state.theme === 'dark' ? t('light') : t('dark');
+  document.getElementById('saveLabel').textContent = t('save');
+  document.getElementById('xpLabel').textContent = `✦ ${state.xp} XP`;
+  document.getElementById('footerText').textContent = t('footer');
+  const entries = [
+    ['home','⌂','navHome'],['profile','♡','navProfile'],['avatar','✿','navAvatar'],['skincare','❀','navSkin'],
+    ['makeup','✧','navMakeup'],['palette','◉','navPalette'],['products','▧','navProducts'],['passport','✦','navPassport']
   ];
-  const key = reason === 'avatar' ? 'avatar' : reason === 'quiz' ? 'quiz' : reason === 'palette' ? 'palette' : reason === 'products' ? 'products' : reason === 'share' ? 'share' : '';
-  if(key){ const badge=badgeMap.find(x=>x[0]===key); if(badge && !state.badges.includes(badge[1])) state.badges.push(badge[1]); }
+  nav.innerHTML = state.completed ? entries.map(([id,icon,label]) => `<button class="nav-btn ${state.page===id?'active':''}" data-page="${id}"><span class="ico">${icon}</span>${t(label)}</button>`).join('') : `<span class="eyebrow" style="padding:0 5px;color:var(--muted)">✦ ${state.language==='id'?'PERJALANAN KECANTIKAN · LANGKAH DEMI LANGKAH':'YOUR BEAUTY JOURNEY · ONE STEP AT A TIME'}</span>`;
+}
+function setPage(page) { state.page = page; persist(); render(); window.scrollTo({top:0,behavior:'smooth'}); }
+function addPoints(n, badge) {
+  state.xp += n;
+  if (badge && !state.badges.includes(badge)) state.badges.push(badge);
   persist();
 }
-function updateTopbar(){
-  xpEl.textContent = `✦ ${state.xp} XP`;
-  const nav = [
-    ['home','⌂','Home'],['avatar','♙','Avatar'],['quiz','✧','Fortune Quiz'],
-    ['looks','◈','Lookbook'],['palette','◉','Palette Lab'],['products','▧','Product Cabinet'],['passport','✦','Passport']
-  ];
-  navEl.innerHTML = state.onboarded ? nav.map(([id,ico,label])=>`<button class="nav-btn ${state.page===id?'active':''}" data-page="${id}"><span class="ico">${ico}</span>${label}</button>`).join('') : '';
-}
-function header(title,desc,eyebrow='YOUR BEAUTY JOURNEY'){
-  return `<div class="page-head"><div><div class="eyebrow">${eyebrow}</div><h1>${title}</h1><p>${desc}</p></div><span class="pill">✦ ${state.xp} BEAUTY POINTS</span></div>`;
-}
-function onboard(){
-  return `<section class="page onboard-shell">
-    <div class="onboard-copy"><div class="eyebrow">SHISEIDO BEAUTY COMPANION · #CantikGakHarusSama</div>
-      <h1 class="serif">Your beauty.<br>In your own<br>orbit.</h1>
-      <p>A playful little universe for exploring skincare, makeup, colour and self-expression — without being told to look like anyone else.</p>
-      <div class="onboard-orbit"></div><div class="onboard-mini"><span>✦ No face scan</span><span>✦ No login</span><span>✦ Saved on this device</span></div>
-    </div>
-    <div class="panel onboard-form"><span class="onboard-step">01 / 03 · LET'S MEET</span><h2 class="section-title">What should we call you?</h2><p class="section-copy">Your name becomes part of your Beauty Passport. A nickname is perfect.</p>
-      <form id="nameForm"><div class="field"><label for="displayName">Your name or nickname</label><input id="displayName" name="displayName" maxlength="24" placeholder="e.g. Dira" autocomplete="given-name" required value="${esc(state.name)}"></div>
-      <button class="btn primary" type="submit">Meet your companion <span>→</span></button></form>
-      <div class="privacy-box" style="margin-top:22px">Your profile is stored locally in this browser. No account, no face photo, no facial analysis. You can clear it any time.</div>
-    </div></section>`;
-}
-function chooseJourney(){
-  return `<section class="page">${header(`Lovely to meet you, ${esc(state.name)}.`, 'First, shape your little digital companion. Then choose the kind of beauty adventure you feel like exploring.','02 / 03 · MAKE IT YOURS')}
-    <div class="avatar-layout">
-      <div class="avatar-stage"><div class="stage-orbit"><i></i><i></i><i></i></div><span class="stage-label">YOUR COMPANION</span><canvas id="avatarCanvas" aria-label="3D avatar preview"></canvas><span class="stage-drag">A tiny preview · rotate by dragging</span></div>
-      <div class="avatar-panel"><div class="panel avatar-info"><div class="status">Ready for your personal touch</div><h2>Let's make your avatar.</h2><p class="mini-note">Create a fully customisable 3D companion: tweak face and body shape, skin tone, hair, styling, clothes and makeup. The creator gives you proper 3D controls; your finished avatar comes straight back here.</p>
-       <div class="avatar-quick"><div><b>3D</b>Humanoid model</div><div><b>CC0</b>Base assets</div><div><b>Local</b>No account</div></div>
-       <div class="avatar-actions"><button class="btn primary" id="openAvatarMaker">✦ Open 3D Avatar Studio</button><button class="btn secondary" id="skipAvatar">I'll do this later</button></div>
-       <p class="mini-note">The external studio is open source. Use its manual sliders and parts; its optional photo-based helper is not needed for this experience.</p>
-      </div></div>
-    </div>
-    <div class="panel pad" style="margin-top:20px"><span class="onboard-step">03 / 03 · CHOOSE YOUR ADVENTURE</span><h2 class="section-title">What are we exploring today?</h2><p class="section-copy">Pick one — you can change this later.</p>
-      <div class="grid three" id="journeyChoices">
-        <button class="journey-card ${state.journey==='skincare'?'selected':''}" data-journey="skincare"><span class="symbol">🫧</span><h3>Skin Rituals</h3><p>Build a routine that fits your skin, environment and actual everyday life.</p><span class="corner"></span></button>
-        <button class="journey-card ${state.journey==='makeup'?'selected':''}" data-journey="makeup"><span class="symbol">💄</span><h3>Makeup Playground</h3><p>Explore finishes, colour moods, creative contrast and personal style.</p><span class="corner"></span></button>
-        <button class="journey-card ${state.journey==='both'?'selected':''}" data-journey="both"><span class="symbol">🌙</span><h3>The Whole Universe</h3><p>Mix skincare and makeup into a wider beauty story. The full experience!</p><span class="corner"></span></button>
-      </div><div class="actions" style="margin-top:18px"><button class="btn primary" id="enterWorld">Enter my beauty universe →</button></div>
-    </div></section>`;
-}
-function home(){
-  const done = state.quizDone;
-  return `<section class="page">${header(`Welcome back, ${esc(state.name)}.`, 'Your little beauty universe is ready. Pick up where you left off, or wander somewhere new.','YOUR PERSONAL BEAUTY UNIVERSE')}
-   <div class="grid two">
-    <div class="onboard-copy" style="min-height:320px;border-radius:28px"><div class="eyebrow">TODAY'S LITTLE REMINDER</div><h2 class="serif" style="font-size:clamp(2.4rem,4vw,4rem);margin:18px 0">You do not have to become a different shade to become more yourself.</h2><p>Explore your preferences, play with colour, and make a beauty story that feels like yours.</p></div>
-    <div class="panel pad"><div class="eyebrow">YOUR PROGRESS</div><h2 class="section-title">A universe in progress</h2><div class="grid three" style="margin:18px 0"><div class="stat"><b>${state.xp}</b><span>Beauty points</span></div><div class="stat"><b>${state.badges.length}</b><span>Badges earned</span></div><div class="stat"><b>${state.quizDone?'100%':'—'}</b><span>Fortune quiz</span></div></div><div class="progress"><i style="width:${Math.min(100,state.xp/3)}%"></i></div><p class="mini-note">Earn points by exploring the studio, completing your quiz, saving palettes and collecting your beauty passport.</p>
-      <div class="actions" style="margin-top:18px"><button class="btn primary" data-go="quiz">${done?'Revisit':'Begin'} the Fortune Quiz</button><button class="btn secondary" data-go="passport">Open my Passport</button></div>
-    </div>
-   </div>
-   <h2 class="section-title" style="margin-top:26px">Choose your next little adventure</h2><div class="grid three" style="margin-top:15px">
-    ${[['avatar','🎭','Avatar Studio','Mould your 3D companion.'],['quiz','🔮','Fortune Quiz','Discover the beauty story in your answers.'],['looks','🪄','Lookbook','Try Harmony or Opposites Attract.'],['palette','🎨','Palette Lab','Spin, tint and save your own colour worlds.'],['products','🪞','Product Cabinet','Browse real Shiseido product photography.'],['passport','✦','Beauty Passport','Your signature, badges and shareable card.']].map(([id,ic,t,d])=>`<button class="journey-card" data-go="${id}"><span class="symbol">${ic}</span><h3>${t}</h3><p>${d}</p><span class="corner"></span></button>`).join('')}
-   </div></section>`;
+function pct(n,total) { return Math.max(0,Math.min(100,Math.round(n/total*100))); }
+function header(title, copy, eyebrow='SHISEIDO BEAUTY COMPANION') {
+  return `<div class="page-head"><div><div class="eyebrow">${eyebrow}</div><h1>${title}</h1><p>${copy}</p></div><span class="pill">✦ ${state.xp} XP</span></div>`;
 }
 
-const questions = [
- {id:'skinFeel',group:'SKIN NOTES',title:'If your skin had a weather forecast, what would it be?',desc:'No right answers. Think about how it behaves most days, not how it looks in one mirror moment.',multi:false,when:['skincare','both'],opts:[['☀️','Mostly sunny','Comfortable, balanced and fairly predictable.'],['🏜️','Desert afternoon','Often feels tight, flaky or thirsty.'],['🌧️','Monsoon season','Gets shiny or oily through the day.'],['🌦️','Four seasons in one day','Some areas feel dry while others get oily.'],['🌫️','A little mysterious','Changes a lot or I am not quite sure.']]},
- {id:'skinMoments',group:'SKIN NOTES',title:'What has been showing up on your skin lately?',desc:'Choose every detail you want your routine to pay attention to. You can skip anything.',multi:true,when:['skincare','both'],opts:[['💧','Dehydration','Tightness or a thirsty feeling.'],['🫧','Breakouts','Occasional or frequent blemishes.'],['🌹','Redness','Flushes or visible sensitivity.'],['🪞','Texture','Uneven feel, bumps or rough patches.'],['🌙','Dark spots','Post-blemish marks or uneven-looking tone.'],['✨','Dull-looking days','I want a fresher-looking finish.'],['🧴','Nothing specific','I am here for consistency and care.']]},
- {id:'routineReality',group:'LIFE & RITUAL',title:'How much time does real life leave you for skincare?',desc:'Let us build around your actual routine, not a 12-step fantasy you abandon by Thursday.',multi:false,when:['skincare','both'],opts:[['⚡','Two minutes, please','Quick and uncomplicated.'],['☕','A slow morning','I enjoy a few thoughtful steps.'],['🌙','Night ritual person','I prefer doing more in the evening.'],['🧪','Let me experiment','I like exploring products and textures.']]},
- {id:'environment',group:'LIFE & RITUAL',title:'Where does your day usually happen?',desc:'Your environment can influence what feels comfortable. Select the closest fit.',multi:false,when:['skincare','both'],opts:[['🏙️','City life','Commutes, traffic, indoor air and AC.'],['🌿','Mostly outdoors','Sun, humidity, heat or lots of movement.'],['🖥️','Mostly indoors','Screens, air conditioning and long desk hours.'],['🧳','Always moving','A mix of places, weather and schedules.']]},
- {id:'suncare',group:'LIFE & RITUAL',title:'How often do you remember sun protection?',desc:'This is a routine check-in, not a judgement. Pick what actually happens.',multi:false,when:['skincare','both'],opts:[['🌞','Most days','Part of my usual routine.'],['🌤️','When I remember','I am trying to be more consistent.'],['☁️','Only on sunny days','Still learning the habit.'],['🫣','I forget a lot','A simple reminder would help.']]},
- {id:'skinGoal',group:'SKIN INTENTIONS',title:'What would you like your skincare routine to help you prioritise?',desc:'Choose the experience you want more of. This is preference matching, not a promise of clinical results.',multi:true,when:['skincare','both'],opts:[['💦','Comfort and hydration','A less tight, more comfortable feeling.'],['🌿','A calmer-feeling routine','Fewer steps and gentle-feeling textures.'],['☀️','Daily sun-care consistency','Make the everyday habit easier to remember.'],['🫧','A fresh, clean finish','A cleansing ritual that feels right.'],['✨','A more radiant-looking finish','A fresh-looking, cared-for appearance.'],['🪞','Keep it simple','I want a routine I can realistically repeat.']]},
- {id:'textureLove',group:'SKIN INTENTIONS',title:'Which product texture would you reach for first?',desc:'Texture can make a routine feel like a treat — or a chore. What do you naturally enjoy?',multi:false,when:['skincare','both'],opts:[['🫧','Light gel','Fresh and quick to settle.'],['🥛','Creamy and cushiony','Comforting, soft and moisturising-feeling.'],['💧','Watery essence','Fluid layers and a light touch.'],['🪶','Silky serum','A focused step with a smooth feel.'],['🌱','No strong preference','I care more about the routine fitting my day.']]},
- {id:'makeupFrequency',group:'MAKEUP PERSONALITY',title:'How often does makeup join your day?',desc:'This helps keep suggestions at the level you actually want to play with.',multi:false,when:['makeup','both'],opts:[['🌱','Almost never','I am curious but very new to it.'],['☕','A few days a week','I like a little routine.'],['✨','Most days','Makeup is part of how I get ready.'],['🎭','When the mood strikes','I like creative looks and special moments.']]},
- {id:'makeupFocus',group:'MAKEUP PERSONALITY',title:'Which part of a look do you love playing with most?',desc:'Pick the feature that tends to get your attention first.',multi:false,when:['makeup','both'],opts:[['🪞','Base and complexion','Skin-like finish, foundation and concealer.'],['🌸','Cheeks','Blush, colour and glow.'],['👁️','Eyes','Liner, shadow and definition.'],['💋','Lips','Colour, shape and finish.'],['🎨','The whole composition','I enjoy balancing all the details.']]},
- {id:'makeupMood',group:'MAKEUP PERSONALITY',title:'Your makeup mood walks into a room before you do…',desc:'Which energy feels the most like you right now?',multi:false,when:['makeup','both'],opts:[['🕊️','Quietly polished','Soft definition, fresh skin, easy elegance.'],['🔥','Main character energy','Bold, expressive and unapologetic.'],['🌸','Romantic daydream','Blush, softness, shimmer and warmth.'],['🪩','Creative chaos','Unexpected colour, texture and contrast.'],['🖤','Minimal but intentional','A few precise details, nothing extra.']]},
- {id:'finish',group:'MAKEUP PERSONALITY',title:'Choose the finish you want to see in the mirror.',desc:'This is about the effect you enjoy — not a rule for your skin.',multi:false,when:['makeup','both'],opts:[['💦','Dewy','Fresh, luminous, skin-like glow.'],['🧊','Soft matte','Diffused and velvety.'],['🪞','Radiant','A polished, light-catching finish.'],['🌫️','Satin','Somewhere between glow and matte.'],['🎭','It depends','I like changing it up.']]},
- {id:'colourStory',group:'COLOUR & EXPRESSION',title:'What kind of colour story makes you curious?',desc:'Choose the palette you would happily play with, even if it is outside your comfort zone.',multi:false,when:['makeup','both'],opts:[['🍑','Warm and sunlit','Peach, terracotta, bronze and honey.'],['🫐','Cool and dreamy','Berry, mauve, plum and soft blue.'],['🌱','Earthy and grounded','Olive, cocoa, muted rose and sand.'],['💎','High contrast','Electric accents, deep tones and opposites.'],['🌈','All of the above','My taste refuses to sit still.']]},
- {id:'beautyBoundary',group:'THE INNER MIRROR',title:'What do you wish beauty conversations would stop telling people?',desc:'This one is personal. Pick the message you would happily retire.',multi:false,when:['skincare','makeup','both'],opts:[['🤎','That lighter is automatically better','Skin tone should never be a beauty ranking.'],['📏','That there is one correct face','Features do not need to fit one template.'],['⏳','That everyone needs to look younger','Age is not a flaw to erase.'],['🛍️','That buying more makes you enough','Care is not measured by a shopping basket.'],['🪞','That other people get to define beauty','I want room to define it for myself.']]},
- {id:'confidence',group:'THE INNER MIRROR',title:'When do you feel most like yourself?',desc:'Pick the moment you want your Beauty Signature to celebrate.',multi:false,when:['skincare','makeup','both'],opts:[['🌻','When I feel comfortable','I am at ease in my own skin.'],['🎨','When I am experimenting','Play is part of my identity.'],['🧘','When things feel simple','Less pressure, more room to breathe.'],['✨','When I express something','My look tells a story.'],['🤝','When I feel understood','I can show up without performing.']]},
- {id:'signatureWord',group:'THE FINAL ORACLE',title:'Choose one word to seal your Beauty Signature.',desc:'Trust your instinct. The first word that feels right is often the most interesting.',multi:false,when:['skincare','makeup','both'],opts:[['🌊','Fluid','I get to change.'],['🌞','Radiant','I do not need permission to shine.'],['🌿','Grounded','I want beauty to feel like care.'],['⚡','Unscripted','I make my own combinations.'],['🌙','Softly powerful','Gentle does not mean small.']]}
+// --- Guided biodata pipeline: one field per screen -------------------------------------------------
+const BIO_STEPS = [
+  {field:'name', title:'nameTitle', copy:'nameCopy', label:'nameLabel', type:'text', placeholder:'namePlaceholder', required:true},
+  {field:'age', title:'ageTitle', copy:'ageCopy', label:'ageLabel', type:'select', required:true},
+  {field:'city', title:'cityTitle', copy:'cityCopy', label:'cityLabel', type:'text', placeholder:'cityPlaceholder', required:false},
+  {field:'lifestyle', title:'lifeTitle', copy:'lifeCopy', label:'lifeLabel', type:'options', required:true}
 ];
-function activeQuestions(){return questions.filter(q=>q.when.includes(state.journey));}
-function renderQuiz(){
- const qs=activeQuestions(); const q=qs[quizIndex];
- if(!q) return renderFortune();
- const selected = quizDraft[q.id] || (q.multi?[]:'');
- const pct = Math.round((quizIndex/qs.length)*100);
- return `<section class="page">${header('A little fortune, written by you.', 'Answer a few playful questions. There is no diagnosis, beauty score or right result — the story comes from your own preferences.','THE BEAUTY ORACLE')}
-  <div class="quiz-shell"><div class="quiz-main"><div class="quiz-head"><span class="pill">CARD ${quizIndex+1} OF ${qs.length}</span><div style="width:min(270px,55%)"><div class="progress"><i style="width:${pct}%"></i></div></div></div>
-    <div class="quiz-card"><article class="quiz-face"><div class="quiz-kicker">✧ ${q.group}</div><h2>${q.title}</h2><p>${q.desc}</p><div class="answer-grid">${q.opts.map(([ic,label,sub])=>{const is=q.multi?selected.includes(label):selected===label;return `<button class="answer-tile ${is?'selected':''}" data-answer="${esc(label)}" data-multi="${q.multi}"><span class="answer-icon">${ic}</span><span><b>${label}</b><br><span class="small muted">${sub}</span></span></button>`}).join('')}</div>
-      <div class="quiz-foot"><button class="btn ghost" id="quizBack" ${quizIndex===0?'disabled':''}>← Back</button><div class="actions"><span class="small muted">${q.multi?'Choose as many as you like.':'Choose one that feels closest.'}</span><button class="btn primary" id="quizNext" ${!selected || (Array.isArray(selected)&&!selected.length)?'disabled':''}>${quizIndex===qs.length-1?'Reveal my fortune':'Next card →'}</button></div></div>
-    </article></div>
-  </div><aside class="quiz-aside"><div class="oracle-side"><div class="eyebrow">THE ORACLE IS LISTENING</div><strong>Not a verdict.<br>A reflection.</strong><p>Your result is a playful style profile based on the answers you choose. Your skin tone is never scored, ranked or treated as something to fix.</p><div style="font-size:2rem;margin-top:12px">✦ ☾ ✧</div></div><div class="panel xp-box"><div class="xp-top"><span>QUEST PROGRESS</span><span>${quizIndex}/${qs.length}</span></div><div class="progress xp-bar"><i style="width:${pct}%"></i></div><p class="mini-note">Complete the cards to unlock your Beauty Signature and earn 120 points.</p></div><div class="quiz-micro">💌 Little note: your answers stay on this device. Skip anything that feels too personal.</div></aside></div></section>`;
+const LIFE_OPTS = [
+  ['indoor','🏡','life1'],['outdoor','☀️','life2'],['mixed','🌤️','life3'],['active','🚲','life4'],['changing','🌀','life5']
+];
+function bioProgress(index) {
+  const labels = [t('stepProfile'), t('stepProfile'), t('stepProfile'), t('stepProfile'), t('stepAvatar'), t('stepSkin'), t('stepMakeup')];
+  return `<div class="step-counter"><span>${t('bioStep')} · ${index+1}/4</span><span>${Math.round((index)/4*100)}%</span></div><div class="progress-line"><i style="width:${(index+1)/4*100}%"></i></div>`;
 }
-function scoreSignature(){
- const a=quizDraft;
- if(a.makeupMood==='Creative chaos'||a.signatureWord==='Unscripted'||a.colourStory==='High contrast') return ['The Contrast Artist','You find joy in unexpected combinations. Your beauty language is expressive, curious and gloriously yours.','🎨'];
- if(a.makeupMood==='Romantic daydream'||a.signatureWord==='Softly powerful'||a.colourStory==='Cool and dreamy') return ['The Bold Romantic','You balance softness with intention. You enjoy warmth, story and expressive details without losing your own edge.','🌹'];
- if(a.makeupMood==='Quietly polished'||a.makeupMood==='Minimal but intentional') return ['The Timeless Minimalist','You like details that feel considered and effortless. Your signature is clarity, intention and a little quiet confidence.','🕊️'];
- if(a.skinFeel==='Desert afternoon'||a.routineReality==='A slow morning'||a.signatureWord==='Grounded') return ['The Dewy Explorer','You are drawn to comfort, care and discovery. You make room for little rituals that feel good in real life.','💧'];
- return ['The Soft Classic','You appreciate balance, flexibility and personal touches. Your beauty story can be gentle one day and unexpected the next.','✨'];
+function renderBioStep() {
+  const item = BIO_STEPS[bioIndex];
+  const value = state.profile[item.field] || '';
+  let control = '';
+  if (item.type === 'text') control = `<div class="field"><label for="bioValue">${t(item.label)}</label><input id="bioValue" type="text" maxlength="${item.field==='name'?28:48}" placeholder="${t(item.placeholder)}" value="${esc(value)}" ${item.required?'required':''} autocomplete="${item.field==='name'?'given-name':'off'}"><small>${item.required?t('dataOptional'):t('maybeLater')}</small></div>`;
+  if (item.type === 'select') control = `<div class="field"><label for="bioValue">${t(item.label)}</label><select id="bioValue"><option value="">${t('agePlaceholder')}</option>${[1,2,3,4].map(i=>`<option value="${i}" ${String(value)===String(i)?'selected':''}>${t('age'+i)}</option>`).join('')}</select></div>`;
+  if (item.type === 'options') control = `<div class="field"><label>${t(item.label)}</label><div class="option-grid">${LIFE_OPTS.map(([v,ic,label])=>`<button class="option ${value===v?'selected':''}" data-bio-option="${v}"><span class="emoji">${ic}</span>${t(label)}</button>`).join('')}</div></div>`;
+  const stepNo = bioIndex+1;
+  return `<section class="page step-shell"><div class="panel step-main">${bioProgress(bioIndex)}<div class="eyebrow">${t('introEyebrow')}</div><h1>${t(item.title)}</h1><p>${t(item.copy)}</p>${control}<div class="actions"><button class="btn primary" id="bioNext">${bioIndex===3?t('saveContinue'):t('next')} →</button>${!item.required?`<button class="btn tertiary" id="bioSkip">${t('skip')}</button>`:''}</div></div><aside class="panel step-side"><div class="eyebrow">${t('biodata')}</div><h2 class="section-title">${t('introTitle').replace('\n',' ')}</h2><p class="section-copy">${t('biodataCopy')}</p><div class="step-dots">${[0,1,2,3].map(i=>`<i class="${i<bioIndex?'done':i===bioIndex?'current':''}"></i>`).join('')}</div><div class="note">${t('noFace')}</div></aside></section>`;
 }
-function renderFortune(){
- const [name,desc,icon]=scoreSignature();
- return `<section class="page">${header('The cards have been listening…', 'Your Beauty Signature is a reflection of your preferences — not a label you have to live up to.','THE FINAL ORACLE')}
-  <div class="panel pad" style="text-align:center"><div class="eyebrow">✧ TAP TO TURN YOUR CARD ✧</div><div class="fortune-wrap"><div class="fortune-card" id="fortuneCard"><div class="fortune-face fortune-back"><div class="seal">✦</div><div class="eyebrow" style="color:#f2d7ca">YOUR BEAUTY SIGNATURE</div><h2 class="serif">A story is waiting.</h2><p>One little turn. Your own words. Your own orbit.</p></div><div class="fortune-face fortune-front"><div class="seal">${icon}</div><div class="eyebrow">YOUR BEAUTY SIGNATURE</div><div class="sig-name">${name}</div><p>${desc}</p><span class="pill">NOT A BEAUTY RANKING</span></div></div></div>
-   <div class="actions" style="justify-content:center"><button class="btn primary" id="turnCard">Turn my card ✦</button><button class="btn secondary" id="acceptFortune">Save my signature →</button><button class="btn light" id="retakeQuiz">Retake quiz</button></div>
-  </div></section>`;
+function saveBioAndContinue(skip=false) {
+  const item = BIO_STEPS[bioIndex];
+  const input = document.getElementById('bioValue');
+  if (item.field === 'lifestyle' && !state.profile.lifestyle) { toast(state.language==='id'?'Pilih aktivitas yang paling sesuai.':'Choose the closest daily activity.'); return; }
+  if (!skip && item.field !== 'lifestyle') {
+    const value = input?.value?.trim() || '';
+    if (item.required && !value) { input?.focus(); return; }
+    if (item.field === 'age' && !value) { input?.focus(); return; }
+    state.profile[item.field] = value;
+  }
+  if (bioIndex === 3) { if (bioEditing) { bioEditing=false; bioIndex=0; state.page='profile'; } else { state.pipelineStep = 4; state.page = 'avatar'; } }
+  else { bioIndex++; state.pipelineStep = bioIndex; }
+  persist(); render();
 }
-function avatarPage(){
- return `<section class="page">${header('Your companion, your rules.', 'Customise a real 3D humanoid model in the external open-source studio. Bring the finished VRM back here to keep it in your browser.','AVATAR STUDIO')}
-  <div class="avatar-layout"><div class="avatar-stage"><div class="stage-orbit"><i></i><i></i><i></i></div><span class="stage-label">${state.avatarSaved?'YOUR SAVED COMPANION':'3D PREVIEW'}</span><canvas id="avatarCanvas" aria-label="3D avatar preview"></canvas><span class="stage-drag">Drag to rotate · scroll to zoom</span></div>
-   <div class="avatar-panel"><div class="panel avatar-info"><div class="status">${state.avatarSaved?'Your avatar is saved on this device':'Ready for the sculpting room'}</div><h2>${esc(state.avatarName||state.name+'\'s companion')}</h2><p class="mini-note">Shape facial features and body proportions, choose skin and eye colour, hair, brows, outfits and makeup. The model supports humanoid bones, expressions, blinking and hair sway.</p>
-     <div class="avatar-quick"><div><b>CC0</b>Avatar assets</div><div><b>VRM</b>Portable model</div><div><b>Local</b>Private storage</div></div>
-     <div class="avatar-actions"><button class="btn primary" id="openAvatarMaker">${state.avatarSaved?'✦ Edit my 3D avatar':'✦ Create my 3D avatar'}</button><button class="btn secondary" id="avatarSurprise">Surprise me with a style idea</button><button class="btn light" id="deleteAvatar" ${state.avatarSaved?'':'disabled'}>Remove saved avatar</button></div>
-     <p class="mini-note">The external creator opens in a popup and returns the VRM directly through browser messaging. It has an optional photo helper; skip that feature and use manual controls to keep this experience photo-free.</p>
-   </div><div class="panel pad"><h3 class="section-title">What is saved?</h3><p class="mini-note">Your profile, quiz, palettes and progress live in localStorage. The 3D avatar file lives in IndexedDB. Nothing is uploaded to a Beauty Companion server.</p></div></div></div></section>`;
+
+// --- Skincare and makeup journeys -------------------------------------------------------------------
+const Q = {
+ skincare: [
+  {id:'feel',title:'skinQ1',desc:'skinQ1d',multi:false,opts:[['dry','🏜️','Dry or tight','Kering / terasa tertarik'],['oily','💧','Oily or shiny','Berminyak / mudah mengilap'],['combo','🌗','Combination','Kombinasi'],['normal','🌿','Mostly balanced','Cenderung seimbang'],['sensitive','🪷','Easily reactive','Mudah bereaksi']]},
+  {id:'concerns',title:'skinQ2',desc:'skinQ2d',multi:true,opts:[['dehydration','💦','Dehydration','Kulit terasa kurang lembap'],['texture','🫧','Uneven texture','Tekstur tidak merata'],['breakouts','🌱','Breakouts','Jerawat / breakout'],['redness','🌸','Redness or discomfort','Kemerahan / tidak nyaman'],['pores','🔎','Visible pores','Tampilan pori'],['dullness','✨','Dull-looking skin','Kulit tampak kusam'],['none','🤍','Nothing specific','Tidak ada fokus khusus']]},
+  {id:'goal',title:'skinQ3',desc:'skinQ3d',multi:false,opts:[['hydrate','💧','Comfort and hydration','Kenyamanan dan hidrasi'],['calm','🌿','A calmer-feeling routine','Rutinitas yang terasa menenangkan'],['clean','🫧','A fresh, clean finish','Rasa bersih dan segar'],['sun','☀️','Daily sun-care consistency','Konsistensi sun-care harian'],['simple','🕊️','A simpler routine','Rutinitas yang lebih sederhana']]},
+  {id:'time',title:'skinQ4',desc:'skinQ4d',multi:false,opts:[['quick','⚡','Around 2 minutes','Sekitar 2 menit'],['medium','⏳','5–10 minutes','5–10 menit'],['slow','🧖','I enjoy a longer ritual','Suka ritual yang lebih panjang']]},
+  {id:'sun',title:'skinQ5',desc:'skinQ5d',multi:false,opts:[['often','🌞','Most days','Hampir setiap hari'],['sometimes','🌤️','A few days a week','Beberapa hari seminggu'],['rare','🏠','Rarely','Jarang']]},
+  {id:'texture',title:'skinQ6',desc:'skinQ6d',multi:false,opts:[['watery','💧','Watery and light','Cair dan ringan'],['serum','🪄','Silky serum','Serum yang lembut'],['cream','☁️','Creamy and cushiony','Krim yang rich dan nyaman'],['foam','🫧','Foamy / fresh','Berbusa / terasa segar'],['any','🌈','Open to anything','Terbuka untuk mencoba']]}
+ ],
+ makeup: [
+  {id:'finish',title:'mkQ1',desc:'mkQ1d',multi:false,opts:[['dewy','💧','Dewy','Glowy dan lembap'],['matte','🪞','Soft matte','Matte lembut'],['radiant','✨','Radiant','Bercahaya'],['satin','🌷','Satin','Satin'],['mix','🎨','A mix, depending on mood','Sesuai suasana hati']]},
+  {id:'style',title:'mkQ2',desc:'mkQ2d',multi:false,opts:[['natural','🌿','Fresh and natural','Fresh dan natural'],['minimal','🕊️','Minimal and polished','Minimal dan rapi'],['romantic','🌹','Soft romantic','Romantis lembut'],['bold','🔥','Bold and expressive','Bold dan ekspresif'],['experimental','🪩','Experimental','Eksperimental']]},
+  {id:'focus',title:'mkQ3',desc:'mkQ3d',multi:false,opts:[['base','🎭','Base and complexion','Base dan complexion'],['eyes','👁️','Eyes','Mata'],['cheeks','🌸','Cheeks','Pipi'],['lips','💋','Lips','Bibir'],['all','💄','The full look','Full look']]},
+  {id:'colour',title:'mkQ4',desc:'mkQ4d',multi:false,opts:[['harmony','🪷','Colours that blend together','Warna yang saling menyatu'],['contrast','⚡','Unexpected colour contrast','Kontras warna yang tak terduga'],['mono','🍇','Monochrome colour stories','Palet monokrom'],['seasonal','🍂','I follow my mood','Mengikuti suasana hati']]},
+  {id:'coverage',title:'mkQ5',desc:'mkQ5d',multi:false,opts:[['sheer','🫧','Sheer / light','Tipis / ringan'],['medium','🌷','Medium','Medium'],['full','🎬','Full coverage','Full coverage'],['none','🤍','I often skip base products','Sering tanpa base']]},
+  {id:'feeling',title:'mkQ6',desc:'mkQ6d',multi:false,opts:[['play','🎨','Playful and creative','Playful dan kreatif'],['confident','✨','Confident','Percaya diri'],['comfortable','☁️','Comfortable in my own skin','Nyaman dengan diri sendiri'],['different','🪩','Free to be different','Bebas menjadi berbeda']]}
+ ]
+};
+function questionText(option, field) {
+  if (state.language === 'id') return option[field] || option.subId || option.labelId || option.label;
+  return option.label || option.sub || option.labelId || '';
 }
-function looksPage(){
- const h = state.look==='harmony';
- return `<section class="page">${header('Two moods. No rules.', 'Choose a look direction. Harmony builds a cohesive mood; Opposites Attract makes room for playful contrast. Neither is better.','THE LOOKBOOK')}
-  <div class="look-grid"><article class="look-card ${h?'selected':''}" data-look="harmony"><div class="look-art"><div class="orb"></div><div class="ribbon"></div></div><h3>Harmony</h3><p>A cohesive colour story, related tones and gentle transitions. Think of it as a visual melody.</p><div class="color-chips"><i style="background:#9f6b48"></i><i style="background:#d4a27f"></i><i style="background:#884a60"></i><i style="background:#e8c5b8"></i></div></article>
-  <article class="look-card ${!h?'selected':''}" data-look="contrast"><div class="look-art contrast"><div class="orb"></div><div class="ribbon"></div></div><h3>Opposites Attract</h3><p>Unexpected pairings, contrasting temperatures and brave colour play. A little visual plot twist.</p><div class="color-chips"><i style="background:#464678"></i><i style="background:#d34f7c"></i><i style="background:#1f4550"></i><i style="background:#d6c8ea"></i></div></article></div>
-  <div class="panel pad" style="margin-top:19px"><h2 class="section-title">Your lookbook notes</h2><p class="section-copy">Based on your chosen direction and answers — not on a score for your complexion.</p><div class="grid two"><div class="soft-panel"><b>${h?'A connected colour story':'A delightful clash'}</b><p class="mini-note">${h?'Try related undertones, a balanced finish and one accent that ties the look together.':'Pair warm and cool notes, matte and sheen, or a soft base with one surprising feature.'}</p></div><div class="soft-panel"><b>Your palette is the playground</b><p class="mini-note">Open Palette Lab to adjust hue, saturation, lightness and transparency, then save the colour story.</p><button class="btn secondary" data-go="palette">Open Palette Lab →</button></div></div></div></section>`;
+function activeQuiz() { return Q[quizKind]; }
+function selectedValue(question) { return state[quizKind].answers[question.id] ?? (question.multi ? [] : ''); }
+function renderQuizPage(kind, pipeline=false) {
+  quizKind = kind;
+  const questions = activeQuiz();
+  const index = Math.min(quizIndex, questions.length-1);
+  const q = questions[index];
+  const selected = selectedValue(q);
+  const percent = Math.round((index/questions.length)*100);
+  const title = kind === 'skincare' ? t('skinTitle') : t('makeupTitle');
+  const copy = kind === 'skincare' ? t('skinCopy') : t('makeupCopy');
+  const optionMarkup = q.opts.map(([value,emoji,labelEn,labelId]) => {
+    const chosen = q.multi ? selected.includes(value) : selected===value;
+    const label = state.language==='id'?labelId:labelEn;
+    return `<button class="option ${chosen?'selected':''}" data-quiz-answer="${value}"><span class="emoji">${emoji}</span><span>${label}</span></button>`;
+  }).join('');
+  const questionTitle = t(q.title), questionDesc = t(q.desc);
+  return `<section class="page"><div class="page-head"><div><div class="eyebrow">${pipeline?'JOURNEY PIPELINE':t(kind==='skincare'?'navSkin':'navMakeup')}</div><h1>${title}</h1><p>${copy}</p></div><span class="pill">${t('questionOf',{n:index+1,total:questions.length})}</span></div>
+   <div class="step-shell"><div class="panel step-main" style="min-height:440px"><div class="step-counter"><span>${t(kind==='skincare'?'navSkin':'navMakeup')} · ${index+1}/${questions.length}</span><span>${percent}%</span></div><div class="progress-line"><i style="width:${(index+1)/questions.length*100}%"></i></div><div class="eyebrow" style="margin-top:24px">${kind==='skincare'?'01 · SKIN PREFERENCES':'02 · MAKEUP PREFERENCES'}</div><h1>${questionTitle}</h1><p>${questionDesc}</p><div class="option-grid">${optionMarkup}</div><div class="actions"><button class="btn tertiary" id="quizBack" ${index===0?'disabled':''}>← ${t('back')}</button><button class="btn primary" id="quizNext" ${(!selected || (Array.isArray(selected)&&!selected.length))?'disabled':''}>${index===questions.length-1?(kind==='skincare'?t('finishSkincare'):t('finishMakeup')):t('next')+' →'}</button></div></div>
+    <aside class="panel step-side"><div class="eyebrow">${t('journeyProgress')}</div><h2 class="section-title">${kind==='skincare'?'🫧':'💄'} ${kind==='skincare'?t('stepSkin'):t('stepMakeup')}</h2><p class="section-copy">${state.language==='id'?'Satu pertanyaan dalam satu waktu. Kamu bisa kembali dan mengubah jawaban.':'One question at a time. You can always go back and change an answer.'}</p><div class="step-dots">${questions.map((_,i)=>`<i class="${i<index?'done':i===index?'current':''}"></i>`).join('')}</div><div class="note">${t('matchNote')}</div></aside></div></section>`;
 }
-function hsl(h,s,l,a=1){return `hsla(${h},${s}%,${l}%,${a})`;}
+function finishQuiz(kind) {
+  const alreadyDone = state[kind].done;
+  state[kind].done = true;
+  if (!alreadyDone) addPoints(30, kind==='skincare'?'Skin Ritual Explorer':'Makeup Explorer');
+  if (kind==='skincare' && !state.makeup.done) {
+    if (!state.completed) { state.pipelineStep=6; state.page='makeup'; quizKind='makeup'; quizIndex=0; persist(); render(); return; }
+  }
+  if (kind==='makeup' && !state.completed) {
+    state.pipelineStep=7; state.page='finish'; persist(); render(); return;
+  }
+  state.page='home'; quizIndex=0; quizReturnToPipeline=false; persist(); render(); toast(t('quizDone'));
+}
+
+// --- Avatar: custom, small procedural chibi model rendered inline with Three.js -----------------------
+const SKIN_SWATCHES = ['#f2cbb8','#dca78b','#c98d70','#b9785e','#8c553f','#603a31','#432b29'];
+const HAIR_SWATCHES = ['#231d24','#49302b','#75472f','#b36c42','#d4b18a','#d6c9c9','#573d77','#b65f86'];
+const EYE_SWATCHES = ['#342320','#69513b','#527a68','#53738d','#78618d'];
+const OUTFIT_SWATCHES = ['#87546c','#b66f82','#d9b3ba','#8c9f91','#677b9e','#d4a96f','#3c394c','#f0e5df'];
+const HAIR_STYLES = [['bob','hairBob'],['long','hairLong'],['pony','hairPony'],['curly','hairCurly'],['bun','hairBun'],['hijab','hairHijab']];
+function avatarPage() {
+ const a=state.avatar;
+ return `<section class="page">${header(t('avatarMenuTitle'),t('avatarMenuCopy'),'PERSONALISASI AVATAR')}
+ <div class="avatar-layout"><div class="avatar-stage"><span class="avatar-stage-label">✿ YOUR DIGITAL MUSE</span><canvas id="avatarCanvas" aria-label="Interactive stylised 3D avatar"></canvas><span class="avatar-stage-hint">${t('avatarHint')}</span></div>
+ <div class="avatar-tools"><div class="panel tool-panel"><h3>${t('shapeFace')}</h3>
+  ${rangeControl('face',t('face'),.75,1.25,.01)}${rangeControl('head',t('head'),.8,1.2,.01)}${rangeControl('body',t('body'),.75,1.25,.01)}${rangeControl('eyesize',t('eyesize'),.75,1.4,.01)}
+ </div><div class="panel tool-panel"><h3>${t('styling')}</h3><div class="field"><label>${state.language==='id'?'Gaya rambut':'Hairstyle'}</label><div class="select-chips">${HAIR_STYLES.map(([v,k])=>`<button class="chip ${a.hairStyle===v?'selected':''}" data-hair-style="${v}">${t(k)}</button>`).join('')}</div></div>
+  ${swatchPicker('skin',t('skinTone'),SKIN_SWATCHES)}${swatchPicker('hair',t('hairColor'),HAIR_SWATCHES)}${swatchPicker('eyes',t('eyeColor'),EYE_SWATCHES)}${swatchPicker('outfit',t('outfit'),OUTFIT_SWATCHES)}${swatchPicker('lip',t('lips'),['#a23d55','#ba6477','#d18b8e','#874055','#6e3044'])}${swatchPicker('blush',t('blush'),['#d47d82','#e7a49c','#c86b80','#b96767'])}
+  <div class="actions" style="margin-top:12px"><button class="btn secondary" id="toggleGlasses">${a.glasses?'✓ ':''}${state.language==='id'?'Kacamata':'Glasses'}</button><button class="btn secondary" id="toggleEarrings">${a.earrings?'✓ ':''}${state.language==='id'?'Anting':'Earrings'}</button><button class="btn tertiary" id="randomAvatar">✧ ${state.language==='id'?'Acak gaya':'Surprise me'}</button></div>
+ </div><div class="panel tool-panel"><div class="avatar-actions"><button class="btn primary" id="saveAvatar">${state.language==='id'?'Simpan avatar':'Save avatar'}</button><button class="btn tertiary" id="resetAvatar">${state.language==='id'?'Reset':'Reset'}</button></div><p class="small muted" style="margin:12px 0 0">${t('stylingHint')} ${t('noFace')}</p></div></div></div></section>`;
+}
+function rangeControl(key,label,min,max,step) {
+ const val=state.avatar[key];
+ return `<div class="control-row"><label for="av-${key}">${label}</label><input id="av-${key}" type="range" min="${min}" max="${max}" step="${step}" value="${val}" data-avatar-range="${key}"><output>${Number(val).toFixed(2)}</output></div>`;
+}
+function swatchPicker(key,label,colors) {
+ const active=state.avatar[key==='skin'?'skin':key==='hair'?'hair':key==='eyes'?'eyes':key];
+ return `<div class="field"><label>${label}</label><div class="swatches">${colors.map(c=>`<button class="swatch ${active===c?'selected':''}" style="background:${c}" data-avatar-color="${key}" data-color="${c}" aria-label="${c}" title="${c}"></button>`).join('')}</div></div>`;
+}
+function makeMaterial(color, roughness=.76, metalness=0) { return new THREE.MeshStandardMaterial({color,roughness,metalness}); }
+function createCuteAvatar(canvas) {
+ if (!THREE || !canvas) { if(canvas) canvas.insertAdjacentHTML('afterend',`<div class="avatar-stage-fallback">A 3D preview needs an internet connection to load Three.js.<br>You can still edit and save your avatar settings.</div>`); return null; }
+ const renderer=new THREE.WebGLRenderer({canvas,alpha:true,antialias:true,powerPreference:'low-power'});
+ renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,1.5)); renderer.outputColorSpace=THREE.SRGBColorSpace;
+ const scene=new THREE.Scene(); const camera=new THREE.PerspectiveCamera(31,1,.1,40); camera.position.set(0,1.2,5.25); camera.lookAt(0,1.05,0);
+ scene.add(new THREE.HemisphereLight(0xfff6f0,0x65546d,2.1));
+ const key=new THREE.DirectionalLight(0xffffff,2.1);key.position.set(2.5,4,4);scene.add(key);
+ const fill=new THREE.DirectionalLight(0xf4c5d5,.85);fill.position.set(-3,2,-2);scene.add(fill);
+ const group=new THREE.Group();scene.add(group);
+ const materials={};
+ const sphereGeo=new THREE.SphereGeometry(1,22,16);
+ const addSphere=(parent,mat,pos,scale,geo=sphereGeo)=>{const m=new THREE.Mesh(geo,mat);m.position.set(...pos);m.scale.set(...scale);parent.add(m);return m;};
+ const rebuild=()=>{
+   while(group.children.length){const c=group.children[0];group.remove(c);if(c.geometry && c.geometry!==sphereGeo)c.geometry.dispose();if(c.material && !Array.isArray(c.material))c.material.dispose();}
+   const a=state.avatar;
+   const skin=makeMaterial(a.skin,.82), hair=makeMaterial(a.hair,.9), eyeWhite=makeMaterial('#fff8f2',.35), iris=makeMaterial(a.eyes,.32), black=makeMaterial('#241b21',.25), outfit=makeMaterial(a.outfit,.82), lip=makeMaterial(a.lip,.55), blush=makeMaterial(a.blush,.9), gold=makeMaterial('#d8b16f',.28,.5), shoe=makeMaterial('#4a3546',.72);
+   // Legs and shoes: softened rounded shapes keep the character cute and low-poly-light.
+   addSphere(group,skin,[-.145,.40,0],[.105,.34,.12]); addSphere(group,skin,[.145,.40,0],[.105,.34,.12]);
+   addSphere(group,shoe,[-.15,.10,.08],[.14,.09,.21]); addSphere(group,shoe,[.15,.10,.08],[.14,.09,.21]);
+   // Torso and neck.
+   addSphere(group,outfit,[0,.91,0],[.34*a.body,.43,.24]); addSphere(group,skin,[0,1.25,0],[.105,.17,.11]);
+   const leftArm=addSphere(group,skin,[-.39,.99,0],[.105,.31,.11]);leftArm.rotation.z=-.22;
+   const rightArm=addSphere(group,skin,[.39,.99,0],[.105,.31,.11]);rightArm.rotation.z=.22;
+   addSphere(group,skin,[-.42,.72,.01],[.095,.1,.1]);addSphere(group,skin,[.42,.72,.01],[.095,.1,.1]);
+   // Oversized adjustable head.
+   const head=addSphere(group,skin,[0,1.72,0],[.43*a.face,.48*a.head,.37]);
+   // Ear details.
+   addSphere(group,skin,[-.425,1.68,0],[.09,.12,.075]);addSphere(group,skin,[.425,1.68,0],[.09,.12,.075]);
+   // Hair cap and configurable shape.
+   const cap=addSphere(group,hair,[0,1.99,-.025],[.455*a.head,.33,.40]);
+   const style=a.hairStyle;
+   if(style==='bob'||style==='long'||style==='curly'||style==='pony'||style==='bun'){
+     addSphere(group,hair,[-.37,1.69,-.02],[.13,style==='long'?.54:.32,.19]);
+     addSphere(group,hair,[.37,1.69,-.02],[.13,style==='long'?.54:.32,.19]);
+   }
+   if(style==='long'){addSphere(group,hair,[-.27,1.26,-.08],[.13,.45,.16]);addSphere(group,hair,[.27,1.26,-.08],[.13,.45,.16]);}
+   if(style==='pony'){addSphere(group,hair,[.42,1.74,-.24],[.17,.33,.15]);addSphere(group,hair,[.48,1.43,-.22],[.12,.31,.12]);}
+   if(style==='curly'){for(let i=0;i<9;i++){const ang=i/9*Math.PI*2;addSphere(group,hair, [Math.cos(ang)*.39,1.91+Math.sin(ang)*.17,-.005],[.13,.14,.13]);}}
+   if(style==='bun'){addSphere(group,hair,[0,2.27,-.12],[.18,.18,.18]);}
+   if(style==='hijab'){
+     const scarf=makeMaterial(a.hair,.94);addSphere(group,scarf,[0,1.81,-.015],[.49,.52,.42]);
+     addSphere(group,scarf,[0,1.35,-.04],[.48,.27,.29]);
+     addSphere(group,scarf,[-.30,1.48,-.02],[.20,.30,.22]);addSphere(group,scarf,[.30,1.48,-.02],[.20,.30,.22]);
+     // face opening is kept clear with a softly framed oval.
+   } else {
+     addSphere(group,hair,[-.16,2.02,.26],[.19,.14,.12]); addSphere(group,hair,[.08,2.08,.27],[.22,.13,.12]);
+   }
+   // Eyes, pupils, brows, little nose and smile.
+   const eyeY=1.72, eyeZ=.337, eyeX=.155*a.face;
+   const eyeL=addSphere(group,eyeWhite,[-eyeX,eyeY,eyeZ],[.086*a.eyesize,.103*a.eyesize,.042]);
+   const eyeR=addSphere(group,eyeWhite,[eyeX,eyeY,eyeZ],[.086*a.eyesize,.103*a.eyesize,.042]);
+   addSphere(group,iris,[-eyeX,eyeY-.005,eyeZ+.035],[.045*a.eyesize,.061*a.eyesize,.022]);
+   addSphere(group,iris,[eyeX,eyeY-.005,eyeZ+.035],[.045*a.eyesize,.061*a.eyesize,.022]);
+   addSphere(group,black,[-eyeX,eyeY-.005,eyeZ+.052],[.019,.032,.012]);addSphere(group,black,[eyeX,eyeY-.005,eyeZ+.052],[.019,.032,.012]);
+   const brow=makeMaterial(a.hair,.85);const b1=addSphere(group,brow,[-eyeX,1.86,.32],[.08,.018,.025]);b1.rotation.z=.12;const b2=addSphere(group,brow,[eyeX,1.86,.32],[.08,.018,.025]);b2.rotation.z=-.12;
+   addSphere(group,skin,[0,1.63,.368],[.045,.055,.04]);
+   addSphere(group,lip,[0,1.51,.351],[.075,.025,.025]);
+   addSphere(group,blush,[-.27,1.56,.29],[.09,.042,.018]);addSphere(group,blush,[.27,1.56,.29],[.09,.042,.018]);
+   if(a.makeup>.2){addSphere(group,lip,[-eyeX,1.83,.352],[.09,.028,.018]);addSphere(group,lip,[eyeX,1.83,.352],[.09,.028,.018]);}
+   if(a.glasses){const frame=makeMaterial('#5b4655',.4,.15);for(const x of [-eyeX,eyeX]){const ring=new THREE.Mesh(new THREE.TorusGeometry(.105,.012,6,20),frame);ring.position.set(x,eyeY,eyeZ+.06);group.add(ring);}const bridge=new THREE.Mesh(new THREE.CylinderGeometry(.012,.012,.13,8),frame);bridge.rotation.z=Math.PI/2;bridge.position.set(0,eyeY,eyeZ+.06);group.add(bridge);}
+   if(a.earrings){for(const x of [-.46,.46]){const e=new THREE.Mesh(new THREE.TorusGeometry(.045,.01,6,14),gold);e.position.set(x,1.51,.03);group.add(e);}}
+   // Floating floor and soft pedestal.
+   const base=new THREE.Mesh(new THREE.CylinderGeometry(.58,.65,.12,40),makeMaterial('#fff9f6',.48));base.position.y=.02;group.add(base);
+   group.position.y=.02;
+   avatarRuntime.blinkTargets=[eyeL,eyeR];avatarRuntime.armTargets=[leftArm,rightArm];
+ };
+ avatarRuntime={renderer,scene,camera,group,canvas,rebuild,blinkTargets:[],armTargets:[],drag:false,lastX:0,lastY:0,zoom:5.25,disposed:false};
+ rebuild();
+ const resize=()=>{if(avatarRuntime?.disposed)return;const w=Math.max(1,canvas.clientWidth),h=Math.max(1,canvas.clientHeight);renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix();};
+ const ro=new ResizeObserver(resize);ro.observe(canvas);avatarRuntime.ro=ro;resize();
+ canvas.addEventListener('pointerdown',e=>{avatarRuntime.drag=true;avatarRuntime.lastX=e.clientX;avatarRuntime.lastY=e.clientY;canvas.setPointerCapture?.(e.pointerId);});
+ canvas.addEventListener('pointerup',()=>avatarRuntime.drag=false);canvas.addEventListener('pointercancel',()=>avatarRuntime.drag=false);
+ canvas.addEventListener('pointermove',e=>{if(!avatarRuntime.drag)return;const dx=e.clientX-avatarRuntime.lastX;avatarRuntime.lastX=e.clientX;avatarRuntime.group.rotation.y+=dx*.009;});
+ canvas.addEventListener('wheel',e=>{e.preventDefault();avatarRuntime.zoom=Math.max(4,Math.min(7,avatarRuntime.zoom+e.deltaY*.004));camera.position.z=avatarRuntime.zoom;},{passive:false});
+ const start=performance.now();
+ const animate=()=>{if(!avatarRuntime||avatarRuntime.disposed)return;const time=(performance.now()-start)/1000;group.position.y=.02+Math.sin(time*1.4)*.025;group.rotation.y+=avatarRuntime.drag?0:0;const blink=(Math.sin(time*2.15)>0.985)?0.12:1;for(const eye of avatarRuntime.blinkTargets)eye.scale.y=.103*state.avatar.eyesize*blink;avatarRuntime.armTargets[1].rotation.z=.22+Math.sin(time*1.6)*.035;renderer.render(scene,camera);avatarRuntime.frame=requestAnimationFrame(animate);};
+ animate();return avatarRuntime;
+}
+function destroyAvatarRuntime(){if(!avatarRuntime)return;avatarRuntime.disposed=true;cancelAnimationFrame(avatarRuntime.frame);avatarRuntime.ro?.disconnect();avatarRuntime.renderer.dispose();avatarRuntime=null;}
+function initAvatar(){destroyAvatarRuntime();const canvas=document.getElementById('avatarCanvas');if(canvas)createCuteAvatar(canvas);}
+function rebuildAvatarSoon(){clearTimeout(avatarBuildTimer);avatarBuildTimer=setTimeout(()=>{if(avatarRuntime&&!avatarRuntime.disposed)avatarRuntime.rebuild();},110);}
+function randomizeAvatar(){const pick=a=>a[Math.floor(Math.random()*a.length)];state.avatar.skin=pick(SKIN_SWATCHES);state.avatar.hair=pick(HAIR_SWATCHES);state.avatar.eyes=pick(EYE_SWATCHES);state.avatar.outfit=pick(OUTFIT_SWATCHES);state.avatar.hairStyle=pick(HAIR_STYLES.map(x=>x[0]));state.avatar.face=.85+Math.random()*.3;state.avatar.head=.9+Math.random()*.2;state.avatar.body=.9+Math.random()*.2;persist();render();}
+
+// --- Dashboard, profile, palette, products and share card -------------------------------------------
+function homePage(){
+ const tasks=[['profile','stepProfile',!!state.profile.name],['avatar','stepAvatar',!!state.avatar],['skincare','stepSkin',state.skincare.done],['makeup','stepMakeup',state.makeup.done]];
+ const done=tasks.filter(x=>x[2]).length;
+ const menu=[['profile','♡','profileTitle','profileCopy'],['avatar','✿','avatarMenuTitle','avatarMenuCopy'],['skincare','❀','skinMenuTitle','skinMenuCopy'],['makeup','✧','makeupMenuTitle','makeupMenuCopy'],['palette','◉','paletteTitle','paletteCopy'],['products','▧','productTitle','productCopy']];
+ return `<section class="page"><div class="hero-card"><div class="eyebrow">#CantikGakHarusSama</div><h1>${t('homeTitle',{name:esc(state.profile.name)})}</h1><p>${t('homeCopy')}</p><span class="pill" style="background:#fff2;color:white;border-color:#fff4">✦ ${state.xp} XP · ${state.badges.length} badges</span></div>
+ <div class="grid two" style="margin-top:20px;align-items:stretch"><div class="panel pad"><div class="eyebrow">${t('journeyProgress')}</div><h2 class="section-title">${done}/4 ${state.language==='id'?'bagian perjalanan':'journey sections'}</h2><div class="progress" style="margin:15px 0"><i style="width:${done/4*100}%"></i></div>${tasks.map(([id,label,complete])=>`<div class="task-row"><div><strong>${t(label)}</strong><small>${complete?t('done'):t('maybeLater')}</small></div><span class="status-badge">${complete?'✓ '+t('done'):t('open')}</span></div>`).join('')}<div class="actions" style="margin-top:15px"><button class="btn primary" data-page="${!state.skincare.done?'skincare':!state.makeup.done?'makeup':'passport'}">${t('resume')} →</button></div></div>
+ <div class="panel pad"><div class="eyebrow">#CantikGakHarusSama</div><h2 class="section-title" style="font-size:1.8rem">${state.language==='id'?'Beda wajah, sama berharganya.':'Different faces. Equal beauty.'}</h2><p class="section-copy">${state.language==='id'?'Warna kulit bukan skor. Rutinitas dan makeup adalah pilihan ekspresi, bukan kewajiban untuk menjadi orang lain.':'Skin tone is not a score. Skincare and makeup are forms of expression, not requirements to become someone else.'}</p><div class="grid three"><div class="stat"><b>${state.xp}</b><span>${t('points')}</span></div><div class="stat"><b>${state.badges.length}</b><span>${t('earned')}</span></div><div class="stat"><b>${state.savedProducts.length}</b><span>${t('picks')}</span></div></div></div></div>
+ <div class="menu-cards">${menu.map(([id,ic,title,desc])=>`<button class="menu-card" data-page="${id}"><span class="emoji">${ic}</span><h3>${t(title)}</h3><p>${t(desc)}</p></button>`).join('')}</div></section>`;
+}
+function profilePage(){
+ const p=state.profile;
+ const rows=[['name',t('nameLabel'),p.name],['age',t('ageLabel'),p.age?t('age'+p.age):''],['city',t('cityLabel'),p.city],['lifestyle',t('lifeLabel'),p.lifestyle?t('life'+({indoor:1,outdoor:2,mixed:3,active:4,changing:5}[p.lifestyle])):'']];
+ return `<section class="page">${header(t('profileTitle'),t('profileCopy'),'BEAUTY PROFILE')}<div class="grid two"><div class="panel pad"><h2 class="section-title">${t('biodata')}</h2><div class="profile-grid">${rows.map(([k,label,value])=>`<div class="profile-field"><small>${label}</small><b>${esc(value||t('noAnswer'))}</b></div>`).join('')}</div><div class="actions" style="margin-top:18px"><button class="btn primary" id="editBio">${t('editProfile')}</button></div></div><div class="panel pad"><h2 class="section-title">${state.language==='id'?'Pilihan tersimpan':'Saved preferences'}</h2><div class="task-row"><div><strong>${t('stepAvatar')}</strong><small>${t(state.avatar.hairStyle==='hijab'?'hairHijab':'hair'+state.avatar.hairStyle[0].toUpperCase()+state.avatar.hairStyle.slice(1))}</small></div><button class="btn secondary" data-page="avatar">${t('edit')}</button></div><div class="task-row"><div><strong>${t('stepSkin')}</strong><small>${state.skincare.done?t('done'):t('noAnswer')}</small></div><button class="btn secondary" data-page="skincare">${t('edit')}</button></div><div class="task-row"><div><strong>${t('stepMakeup')}</strong><small>${state.makeup.done?t('done'):t('noAnswer')}</small></div><button class="btn secondary" data-page="makeup">${t('edit')}</button></div></div></div><div class="privacy" style="margin-top:18px">${t('localNote')} ${t('noFace')}</div></section>`;
+}
 function palettePage(){
- const p=state.palette; const color=hsl(p.h,p.s,p.l,p.a/100);
- const saved=state.palettes||[];
- return `<section class="page">${header('Spin your own colour universe.', 'Rotate hue, darken or lighten, pull saturation up or down, and control alpha. The colour is a creative tool — never a skin-tone correction.','PALETTE LAB')}
-  <div class="palette-layout"><div class="panel wheel-card"><div class="eyebrow">YOUR CURRENT COLOUR</div><div class="color-wheel" id="colorWheel" style="background:conic-gradient(from ${p.h}deg,#ef4444,#eab308,#22c55e,#06b6d4,#3b82f6,#8b5cf6,#ec4899,#ef4444);animation-duration:${Math.max(8,40-p.s/3)}s"></div><div style="text-align:center"><b style="font:1.5rem Georgia;color:var(--wine)">${color.toUpperCase()}</b><p class="mini-note">HSL ${Math.round(p.h)}° · ${Math.round(p.s)}% · ${Math.round(p.l)}% · Alpha ${Math.round(p.a)}%</p></div><div class="palette-preview"><i style="background:${hsl(p.h,p.s,p.l,p.a/100)}"></i><i style="background:${hsl((p.h+28)%360,p.s,Math.min(90,p.l+13),p.a/100)}"></i><i style="background:${hsl((p.h+180)%360,p.s,Math.max(10,p.l-12),p.a/100)}"></i><i style="background:${hsl((p.h+330)%360,Math.min(100,p.s+12),Math.min(90,p.l+5),p.a/100)}"></i></div><div class="actions"><button class="btn primary" id="rotatePalette">↻ Rotate colour +30°</button><button class="btn secondary" id="randomPalette">Surprise palette ✦</button></div></div>
-   <div class="panel palette-sliders"><div class="eyebrow">FINE-TUNE THE FORMULA</div><h2 class="section-title">Make it yours.</h2><p class="section-copy">Four controls, endless little variations.</p>
-    ${[['h','Hue / rotation',0,359,'°'],['s','Saturation',0,100,'%'],['l','Lightness',0,100,'%'],['a','Alpha / opacity',0,100,'%']].map(([k,l,min,max,u])=>`<label class="range-row"><span>${l}</span><input type="range" min="${min}" max="${max}" value="${p[k]}" data-palette="${k}"><output>${p[k]}${u}</output></label>`).join('')}
-    <div class="actions" style="margin-top:22px"><button class="btn primary" id="savePalette">Save this colour story</button><button class="btn light" id="resetPalette">Reset</button></div>
-    <div style="margin-top:22px"><b class="small">Saved colour stories</b><div style="margin-top:8px">${saved.length?saved.map((x,i)=>`<button class="saved-palette" data-saved-palette="${i}"><i style="background:${hsl(x.h,x.s,x.l,x.a/100)}"></i>${esc(x.name||'Palette '+(i+1))}</button>`).join(''):'<span class="mini-note">No saved palettes yet. Save one you love.</span>'}</div></div>
-   </div></div></section>`;
+ const p=state.palette;const color=`hsla(${p.h},${p.s}%,${p.l}%,${p.a/100})`;
+ const shades=[0,30,180,330].map((x,i)=>`hsla(${(p.h+x)%360},${p.s}%,${Math.max(15,Math.min(90,p.l+(i===1?14:i===2?-12:0)))}%,${p.a/100})`);
+ return `<section class="page">${header(t('paletteTitle'),t('paletteCopy'),'COLOUR STUDIO')}<div class="palette-layout"><div class="panel pad"><h2 class="section-title">${state.language==='id'?'Warna pilihanmu':'Your colour'}</h2><div id="paletteMainColor" style="height:170px;border-radius:19px;background:${color};box-shadow:inset 0 0 0 1px #0001"></div><p style="font-weight:950;color:var(--wine);font-size:1.1rem">${color}</p><div class="actions"><button class="btn secondary" id="rotateHue">↻ ${state.language==='id'?'Putar hue':'Rotate hue'}</button><button class="btn tertiary" id="randomPalette">✧ ${state.language==='id'?'Acak':'Surprise me'}</button><button class="btn primary" id="savePalette">♡ ${t('savePick')}</button></div></div><div class="panel pad"><div class="range-wrap"><label><span>Hue</span><output>${p.h}°</output></label><input type="range" min="0" max="359" value="${p.h}" data-palette="h"></div><div class="range-wrap"><label><span>${state.language==='id'?'Saturasi':'Saturation'}</span><output>${p.s}%</output></label><input type="range" min="0" max="100" value="${p.s}" data-palette="s"></div><div class="range-wrap"><label><span>${state.language==='id'?'Terang / gelap':'Lightness'}</span><output>${p.l}%</output></label><input type="range" min="5" max="95" value="${p.l}" data-palette="l"></div><div class="range-wrap"><label><span>Alpha</span><output>${p.a}%</output></label><input type="range" min="5" max="100" value="${p.a}" data-palette="a"></div><div class="palette-preview" id="paletteSwatchPreview" style="height:110px;border-radius:15px;overflow:hidden">${shades.map(s=>`<i style="background:${s}"></i>`).join('')}</div><h3 class="section-title" style="margin-top:20px">${state.language==='id'?'Palet tersimpan':'Saved palettes'}</h3>${state.palettes.length?state.palettes.map((x,i)=>`<button class="chip" data-palette-load="${i}"><span style="display:inline-block;width:12px;height:12px;border-radius:50%;vertical-align:-2px;background:hsla(${x.h},${x.s}%,${x.l}%,${x.a/100})"></span> ${esc(x.name)}</button>`).join(' '):`<span class="muted small">${t('noAnswer')}</span>`}</div></div></section>`;
 }
-function productCards(items=null){
- let list=items ? [...items] : CATALOGUE.filter(p=> productFilter==='all'||p.category===productFilter);
- if(productSearch) list=list.filter(p=>`${p.name} ${p.description} ${p.tags.join(' ')}`.toLowerCase().includes(productSearch.toLowerCase()));
- return list.map(p=>`<article class="product-card"><div class="product-image"><img src="${esc(p.image)}" alt="${esc(p.name)} product photography" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='block'"><div class="img-missing">${esc(p.name)}</div><span class="pill" style="position:absolute;left:8px;top:8px">${p.category==='makeup'?'MAKEUP':'SKINCARE'}</span></div><h3>${esc(p.name)}</h3><div class="meta">${esc(p.size||'')} ${p.shades?`· ${p.shades} shades listed`:''}</div><div class="price">${money(p.price)}</div><p class="mini-note">${esc(p.description)}</p><div class="actions"><a class="btn primary" href="${esc(p.url)}" target="_blank" rel="noopener">View product ↗</a><button class="btn secondary" data-save-product="${p.id}">${state.savedProducts.includes(p.id)?'Saved ✓':'♡ Save'}</button></div><a class="source-link" href="${esc(p.imageSource)}" target="_blank" rel="noopener">Photo source ↗</a></article>`).join('');
+function formatMoney(value){return new Intl.NumberFormat(state.language==='id'?'id-ID':'en-US',{style:'currency',currency:'IDR',maximumFractionDigits:0}).format(value);}
+function productList(){
+ let list=CATALOGUE.filter(p=>productFilter==='all'||p.category===productFilter);
+ if(productSearch)list=list.filter(p=>(p.name+' '+(p.tags||[]).join(' ')+' '+p.description).toLowerCase().includes(productSearch.toLowerCase()));
+ return list;
 }
-function recommendProducts(){
- const a=state.answers||{}; const scored=CATALOGUE.map(p=>{let score=0;const tags=p.tags||[];
-  const add=(tag,n=3)=>{if(tags.includes(tag))score+=n;};
-  if(a.skinFeel==='Desert afternoon'||(a.skinMoments||[]).includes('Dehydration'))add('hydration',5);
-  if(a.suncare&&a.suncare!=='Most days')add('sun-care',6);
-  if(a.skinGoal?.includes('Daily sun-care consistency'))add('sun-care',5);
-  if(a.skinGoal?.includes('Comfort and hydration'))add('hydration',4);
-  if(a.skinGoal?.includes('A fresh, clean finish'))add('cleanse',4);
-  if(a.textureLove==='Watery essence')add('essence',4);
-  if(a.textureLove==='Silky serum')add('serum',4);
-  if(a.textureLove==='Creamy and cushiony')add('hydration',3);
-  if(a.routineReality==='Two minutes, please'){add('sun-care',2);add('cleanse',2);}
-  if(a.finish==='Dewy')add('glow',5);
-  if(a.finish==='Soft matte')add('matte',5);
-  if(a.finish==='Radiant')add('radiant',5);
-  if(a.colourStory==='High contrast')add('contrast',5);
-  if(a.makeupMood==='Creative chaos')add('contrast',4);
-  if(a.makeupFocus==='Lips')add('lips',6);
-  if(a.makeupFocus==='Cheeks')add('cheek',6);
-  if(a.makeupFocus==='Base and complexion'){add('foundation',5);add('base',4);}
-  if(a.makeupFocus==='Eyes')add('makeup',1);
-  if(p.category==='skincare'&&['skincare','both'].includes(state.journey))score+=1;
-  if(p.category==='makeup'&&['makeup','both'].includes(state.journey))score+=1;
-  return {p,score};}).sort((x,y)=>y.score-x.score);
- return scored.slice(0,4).map(x=>x.p);
+function scoreProducts(category){
+ const answers=category==='skincare'?state.skincare.answers:state.makeup.answers;
+ return CATALOGUE.filter(p=>p.category===category).map(p=>{
+  let score=0;const tags=p.tags||[];
+  const add=(tag,n=2)=>{if(tags.includes(tag))score+=n;};
+  if(category==='skincare'){
+   if(answers.concerns?.includes('dehydration')||answers.goal==='hydrate')add('hydration',5);
+   if(answers.sun==='often'||answers.goal==='sun')add('sun-care',6);
+   if(answers.texture==='watery')add('essence',4);if(answers.texture==='serum')add('serum',4);if(answers.texture==='cream')add('hydration',3);if(answers.texture==='foam')add('cleanse',3);
+   if(answers.goal==='clean')add('cleanse',4);if(answers.time==='quick')add('sun-care',2);
+  } else {
+   if(answers.finish==='dewy')add('glow',5);if(answers.finish==='matte')add('matte',5);if(answers.finish==='radiant')add('radiant',5);
+   if(answers.colour==='contrast')add('contrast',5);if(answers.focus==='lips')add('lips',6);if(answers.focus==='cheeks')add('cheek',6);if(answers.focus==='base')add('foundation',5);if(answers.focus==='base')add('base',3);
+  }
+  return {p,score};
+ }).sort((a,b)=>b.score-a.score).slice(0,3).map(x=>x.p);
+}
+function productCards(items){
+ return items.map(p=>`<article class="product-card"><div class="product-image"><img src="${esc(p.image)}" alt="${esc(p.name)} product packshot" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.display='none';this.nextElementSibling.style.display='block'"><div class="missing">${esc(p.name)}</div><span class="product-category">${p.category==='makeup'?t('makeup'):t('skin')}</span></div><h3>${esc(p.name)}</h3><div class="product-meta">${esc(p.size||'')}${p.shades?` · ${p.shades} ${state.language==='id'?'warna':'shades'}`:''}</div><div class="product-price">${formatMoney(p.price)}</div><p>${esc(p.description)}</p><div class="product-actions"><a class="btn primary" href="${esc(p.url)}">${state.language==='id'?'Lihat produk':'View product'} ↗</a><button class="btn secondary" data-save-product="${p.id}">${state.savedProducts.includes(p.id)?'✓ '+t('saved'):'♡ '+t('savePick')}</button></div><div class="product-meta" style="margin-top:9px">${state.language==='id'?'Sumber foto':'Photo source'}: <a href="${esc(p.imageSource)}">${esc(p.source||'Retailer')}</a></div></article>`).join('');
 }
 function productsPage(){
- return `<section class="page">${header('A cabinet of curious things.', 'Browse products in the retailer snapshot and open the original listing for details. Prices are snapshots, not live stock or official Shiseido inventory.','PRODUCT CABINET')}
-   <div class="privacy-box">Product photos are real product-packshot images linked to their source pages. The photos come from Shiseido regional sites and third-party retailers; they are not represented as brand-approved campaign assets.</div>
-   ${state.quizDone?`<div class="panel pad" style="margin-top:18px"><div class="eyebrow">MATCHED FROM YOUR ANSWERS · RULE-BASED</div><h2 class="section-title">A few things to explore</h2><p class="section-copy">These are catalogue matches based on preferences you selected — not a skin diagnosis, ingredient-safety check or shade recommendation.</p><div class="product-grid">${productCards(recommendProducts())}</div></div>`:`<div class="panel pad" style="margin-top:18px"><h2 class="section-title">Want suggestions based on your preferences?</h2><p class="section-copy">Take the Fortune Quiz first. Its transparent rule-based matching uses your selected routine and style preferences.</p><button class="btn secondary" data-go="quiz">Open the Fortune Quiz →</button></div>`}
-   <div class="catalogue-bar"><div class="filter-tabs"><button class="filter-tab ${productFilter==='all'?'active':''}" data-filter="all">All</button><button class="filter-tab ${productFilter==='skincare'?'active':''}" data-filter="skincare">Skincare</button><button class="filter-tab ${productFilter==='makeup'?'active':''}" data-filter="makeup">Makeup</button></div><input class="searchbox" id="productSearch" placeholder="Search the cabinet…" value="${esc(productSearch)}"></div>
-   <div class="product-grid" id="productGrid">${productCards()}</div>
-   <p class="mini-note" style="margin-top:18px">Retailer catalogue reference: Sephora Indonesia Shiseido listing. Direct image sources are credited on each card. Confirm current price, availability and usage rights before any public/commercial launch.</p>
-  </section>`;
+ const skinMatches=state.skincare.done?scoreProducts('skincare'):[];const makeupMatches=state.makeup.done?scoreProducts('makeup'):[];
+ return `<section class="page">${header(t('productTitle'),t('productCopy'),'PRODUCT CABINET')}<div class="note">${t('photoNote')} ${t('matchNote')}</div>
+ ${skinMatches.length?`<div class="panel pad" style="margin-top:18px"><h2 class="section-title">${state.language==='id'?'Eksplorasi skincare untuk preferensimu':'Skincare to explore'}</h2><div class="product-grid">${productCards(skinMatches)}</div></div>`:''}
+ ${makeupMatches.length?`<div class="panel pad" style="margin-top:18px"><h2 class="section-title">${state.language==='id'?'Eksplorasi makeup untuk gayamu':'Makeup to explore'}</h2><div class="product-grid">${productCards(makeupMatches)}</div></div>`:''}
+ <div class="catalogue-tools"><div class="filters"><button class="chip ${productFilter==='all'?'selected':''}" data-filter="all">${t('all')}</button><button class="chip ${productFilter==='skincare'?'selected':''}" data-filter="skincare">${t('skin')}</button><button class="chip ${productFilter==='makeup'?'selected':''}" data-filter="makeup">${t('makeup')}</button></div><input class="searchbox" id="productSearch" placeholder="${t('search')}" value="${esc(productSearch)}"></div><div class="product-grid" id="catalogueGrid">${productCards(productList())}</div><p class="small muted" style="margin-top:16px">${state.language==='id'?'Harga dan ketersediaan dapat berubah. Pastikan data produk dan hak penggunaan foto sebelum kampanye publik.':'Prices and availability may change. Confirm product details and image permissions before a public campaign.'}</p></section>`;
 }
 function passportPage(){
- const [sig,desc,icon]=scoreSignature();
- const earned=['Muse Maker','Oracle Unlocked','Colour Alchemist','Curious Collector','Storyteller'];
- return `<section class="page">${header('Your Beauty Passport.', 'A little record of the choices you made, the things you explored and the story you want to tell.','YOUR PERSONAL PASSPORT')}
-  <div class="passport-grid"><div class="passport-art" id="passportCard"><span class="passport-stamp">SHISEIDO BEAUTY COMPANION</span><h2 class="serif">${esc(state.name)}'s<br>Beauty Universe</h2><div class="passport-avatar"><canvas id="passportCanvas"></canvas></div><div style="position:relative;z-index:2"><div class="eyebrow" style="color:#f2d4ca">YOUR SIGNATURE</div><h2 style="margin:5px 0">${state.quizDone?sig:'Your story is still unfolding'}</h2><p>${state.quizDone?desc:'Try the Fortune Quiz to reveal a playful Beauty Signature built from your own answers.'}</p><span class="passport-stamp">#CantikGakHarusSama</span></div></div>
-   <div class="panel passport-info"><div class="eyebrow">YOUR PROGRESS</div><h3>${state.quizDone?icon+' '+sig:'A blank page, full of possibility'}</h3><p class="mini-note">${state.quizDone?'Your signature is a reflection of your preferences, not a label or a beauty standard.':'Your Beauty Passport becomes more personal as you explore.'}</p><div class="grid three" style="margin:16px 0"><div class="stat"><b>${state.xp}</b><span>Beauty points</span></div><div class="stat"><b>${state.badges.length}</b><span>Badges</span></div><div class="stat"><b>${state.savedProducts.length}</b><span>Saved picks</span></div></div><b class="small">Achievements</b><div class="badge-row">${earned.map((b,i)=>`<span class="achievement ${state.badges.includes(b)?'':'locked'}">${state.badges.includes(b)?'✦':'◇'} ${b}</span>`).join('')}</div>
-   <div class="actions" style="margin-top:18px"><button class="btn primary" id="downloadCard">Download PNG card</button><button class="btn secondary" id="downloadVideo">Create short video</button></div><p class="mini-note">PNG is a static share card. The short video export is WebM where supported by your browser (not MP4). It is generated locally and not uploaded.</p>
-   <div class="privacy-box" style="margin-top:18px"><b>Local-first privacy.</b> Your profile, answers, saved picks and palettes are kept in this browser. The avatar file is kept in IndexedDB. Do not clear site data if you want to keep them. The clear-data button removes this local profile and saved avatar.</div><div class="actions" style="margin-top:18px"><button class="btn light" id="clearData">Clear all my local data</button></div>
-   </div></div></section>`;
+ return `<section class="page">${header(t('passportTitle'),t('passportCopy'),'YOUR BEAUTY PASSPORT')}<div class="grid two" style="align-items:start"><div class="passport-card" id="passportCard"><span class="eyebrow" style="color:#f4d8e1">SHISEIDO BEAUTY COMPANION</span><h2>${esc(state.profile.name)}’s<br>Beauty Passport</h2><div class="passport-avatar">✿</div><div class="eyebrow" style="color:#f1ceda">#CantikGakHarusSama</div><p>${state.language==='id'?'Beda wajah, sama berharganya.':'Different faces. Equal beauty.'}</p><p class="small">${state.skincare.done?'✦ Skincare profile':''} ${state.makeup.done?'✦ Makeup profile':''}</p></div><div class="panel pad"><div class="grid three"><div class="stat"><b>${state.xp}</b><span>${t('points')}</span></div><div class="stat"><b>${state.badges.length}</b><span>${t('earned')}</span></div><div class="stat"><b>${state.savedProducts.length}</b><span>${t('picks')}</span></div></div><h2 class="section-title" style="margin-top:20px">${state.language==='id'?'Lencana perjalanan':'Journey badges'}</h2>${state.badges.length?state.badges.map(b=>`<span class="achievement">✦ ${esc(b)}</span>`).join(''):`<p class="small muted">${t('noAnswer')}</p>`}<div class="actions" style="margin-top:18px"><button class="btn primary" id="downloadCard">${t('createCard')}</button><button class="btn secondary" id="downloadVideo">${t('createVideo')}</button></div><div class="privacy" style="margin-top:18px">${t('localNote')}</div><button class="btn tertiary" id="clearData" style="margin-top:15px">${t('clear')}</button></div></div></section>`;
 }
-function render(){
- updateTopbar();
- if(!state.name){ main.innerHTML=onboard(); }
- else if(!state.avatarSetupDone){ main.innerHTML=chooseJourney(); initScene('avatarCanvas'); }
- else {
-   const page=state.page||'home';
-   const map={home,avatar:avatarPage,quiz:()=>state.quizDone && quizIndex>=activeQuestions().length ? renderFortune() : renderQuiz(),looks:looksPage,palette:palettePage,products:productsPage,passport:passportPage};
-   main.innerHTML=(map[page]||home)();
-   if(page==='avatar') initScene('avatarCanvas');
-   if(page==='passport') initScene('passportCanvas',true);
- }
+function finishPage(){
+ return `<section class="page step-shell"><div class="panel step-main"><div class="eyebrow">✦ ${t('done')}</div><h1>${t('finishTitle')}</h1><p>${t('finishCopy')}</p><div class="actions"><button class="btn primary" id="finishJourney">${t('start')} →</button></div></div><aside class="panel step-side"><div class="eyebrow">YOUR JOURNEY</div><div class="task-row"><strong>${t('stepProfile')}</strong><span class="status-badge">✓</span></div><div class="task-row"><strong>${t('stepAvatar')}</strong><span class="status-badge">✓</span></div><div class="task-row"><strong>${t('stepSkin')}</strong><span class="status-badge">✓</span></div><div class="task-row"><strong>${t('stepMakeup')}</strong><span class="status-badge">✓</span></div></aside></section>`;
 }
-
-// -- 3D companion preview ----------------------------------------------------------------------
-function initScene(canvasId, compact=false){
- const canvas=document.getElementById(canvasId); if(!canvas) return;
- if(!THREE){canvas.outerHTML='<div class="mini-note" style="padding:45px;text-align:center">The 3D preview needs an internet connection to load its rendering library. You can still explore the menus and open the Avatar Studio.</div>';return;}
- if(renderer){ try{renderer.dispose();}catch{} renderer=null; }
- try{
-   renderer=new THREE.WebGLRenderer({canvas,alpha:true,antialias:true,preserveDrawingBuffer:true});
-   renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,2));
-   renderer.setSize(canvas.clientWidth||360,canvas.clientHeight||360,false);
-   renderer.outputColorSpace=THREE.SRGBColorSpace;
-   scene=new THREE.Scene();
-   camera=new THREE.PerspectiveCamera(32,(canvas.clientWidth||360)/(canvas.clientHeight||360),.1,100);
-   camera.position.set(0,1.25,4.2);
-   scene.add(new THREE.HemisphereLight(0xfff1e9,0x604050,2.0));
-   const key=new THREE.DirectionalLight(0xffffff,2.1);key.position.set(2,4,3);scene.add(key);
-   const fill=new THREE.DirectionalLight(0xe8b8b2,1.0);fill.position.set(-3,2,-2);scene.add(fill);
-   avatarGroup=new THREE.Group();scene.add(avatarGroup);
-   if(savedAvatarFile){ loadVRMIntoScene(savedAvatarFile).catch(e=>console.warn('Could not restore 3D avatar',e)); }
-   else drawPlaceholder(avatarGroup);
-   let down=false,lastX=0;
-   canvas.addEventListener('pointerdown',e=>{down=true;lastX=e.clientX;canvas.setPointerCapture?.(e.pointerId)});
-   canvas.addEventListener('pointerup',()=>down=false);
-   canvas.addEventListener('pointermove',e=>{if(down&&avatarGroup){avatarGroup.rotation.y+=(e.clientX-lastX)*.012;lastX=e.clientX;}});
-   canvas.addEventListener('wheel',e=>{if(camera){camera.position.z=Math.max(2.8,Math.min(6,camera.position.z+e.deltaY*.002));}},{passive:true});
-   const resize=()=>{if(!renderer||!camera||!canvas.isConnected)return;const w=canvas.clientWidth||360,h=canvas.clientHeight||360;renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix();};
-   const ro=new ResizeObserver(resize);ro.observe(canvas);
-   if(renderLoop) cancelAnimationFrame(renderLoop);
-   const tick=()=>{if(!renderer||!canvas.isConnected)return;const dt=clock.getDelta();if(currentVRM&&currentVRM.update)currentVRM.update(dt);if(avatarGroup&&!down){avatarGroup.rotation.y+=.0018;}renderer.render(scene,camera);renderLoop=requestAnimationFrame(tick);};tick();
- }catch(e){console.warn('3D preview unavailable',e);canvas.outerHTML='<div class="mini-note" style="padding:45px;text-align:center">3D preview needs WebGL. You can still open the Avatar Studio and save your model.</div>';}
-}
-function drawPlaceholder(group){
- // Stylised 3D mannequin while the user has not imported her own VRM model.
- const skin=new THREE.MeshStandardMaterial({color:0xb87962,roughness:.72});
- const dark=new THREE.MeshStandardMaterial({color:0x38252a,roughness:.65});
- const blush=new THREE.MeshStandardMaterial({color:0xc77b78,roughness:.8});
- const dress=new THREE.MeshStandardMaterial({color:0x7d4058,roughness:.65});
- const sphere=(r,x,y,z,mat,sx=1,sy=1,sz=1)=>{const m=new THREE.Mesh(new THREE.SphereGeometry(r,32,24),mat);m.position.set(x,y,z);m.scale.set(sx,sy,sz);group.add(m);return m;};
- sphere(.39,0,1.52,0,skin,1,.92,.8);sphere(.35,0,1.72,-.06,dark,1.05,.65,.8); // hair cap
- sphere(.06,-.14,1.56,.31,dark,.7,1,1);sphere(.06,.14,1.56,.31,dark,.7,1,1);
- sphere(.035,-.13,1.58,.37,new THREE.MeshStandardMaterial({color:0x3c2730}));sphere(.035,.13,1.58,.37,new THREE.MeshStandardMaterial({color:0x3c2730}));
- sphere(.08,-.25,1.43,.25,blush,.6,.55,.35);sphere(.08,.25,1.43,.25,blush,.6,.55,.35);
- sphere(.43,0,.9,0,dress,1,.95,.62);sphere(.16,0,1.22,0,skin,.75,1.1,.75);
- sphere(.12,-.53,.95,0,skin,.65,2.2,.7);sphere(.12,.53,.95,0,skin,.65,2.2,.7);
- const floor=new THREE.Mesh(new THREE.CircleGeometry(1.2,48),new THREE.MeshBasicMaterial({color:0xffffff,transparent:true,opacity:.22}));floor.rotation.x=-Math.PI/2;floor.position.y=.03;group.add(floor);
- group.position.y=-.15;
-}
-async function loadVRMIntoScene(file){
- if(!THREE||!GLTFLoader||!VRMLoaderPlugin||!scene||!avatarGroup)return;
- const loader=new GLTFLoader();loader.register(parser=>new VRMLoaderPlugin(parser));
- const buffer=file instanceof Blob?await file.arrayBuffer():file;
- const gltf=await loader.parseAsync(buffer,'');
- const vrm=gltf.userData.vrm;
- if(!vrm) throw new Error('This file is not a VRM avatar.');
- if(avatarGroup) scene.remove(avatarGroup);
- avatarGroup=vrm.scene;scene.add(avatarGroup);currentVRM=vrm;
- avatarGroup.position.set(0,-.95,0);
- const box=new THREE.Box3().setFromObject(avatarGroup);const size=box.getSize(new THREE.Vector3());
- const scale=2.25/Math.max(size.y,1);avatarGroup.scale.setScalar(scale);
- const center=box.getCenter(new THREE.Vector3());avatarGroup.position.x=-center.x*scale;avatarGroup.position.y=-box.min.y*scale-.05;avatarGroup.position.z=-center.z*scale;
- camera.position.set(0,size.y*scale*.57,Math.max(3.2,size.y*scale*2.0));camera.lookAt(0,size.y*scale*.48,0);
-}
-
-// -- VRM avatar editor integration -------------------------------------------------------------
-function openMaker(){
- const url=`${MAKER_ORIGIN}/editor/?host=${encodeURIComponent(location.origin)}`;
- popupMaker=window.open(url,'beauty-companion-avatar-maker','width=1280,height=850');
- if(!popupMaker){toast('Please allow pop-ups to open the 3D Avatar Studio.');return;}
- const startHandler=async e=>{
-   if(e.origin!==MAKER_ORIGIN||e.source!==popupMaker)return;
-   const msg=e.data||{};
-   if(msg.type==='avatar-handoff:ready'){
-     const start={type:'avatar-handoff:start',version:1,label:'Beauty Companion',name:state.avatarName||state.name};
-     try { const old=await getAvatarBlob(); if(old){start.vrm=await old.arrayBuffer();popupMaker.postMessage(start,MAKER_ORIGIN,[start.vrm]);} else popupMaker.postMessage(start,MAKER_ORIGIN); }
-     catch { popupMaker.postMessage(start,MAKER_ORIGIN); }
-   }
-   if(msg.type==='avatar-handoff:avatar'&&msg.vrm){
-     const blob=new Blob([msg.vrm],{type:'model/gltf-binary'});
-     await putAvatarBlob(blob);
-     savedAvatarFile=blob; currentVRM=null;
-     state.avatarSaved=true;state.avatarName=msg.name||`${state.name}'s companion`;addXP(25,'avatar');persist();
-     popupMaker?.postMessage({type:'avatar-handoff:received',version:1,ok:true},MAKER_ORIGIN);
-     toast('Your 3D companion is saved on this device ✦');
-     try { if(state.page==='avatar'||!state.avatarSetupDone){render();} } catch(err){console.warn(err)}
-   }
-   if(msg.type==='avatar-handoff:closed') window.removeEventListener('message',startHandler);
- };
- window.addEventListener('message',startHandler);
-}
-function openMakerFromButton(){openMaker();}
-function requestMaker(){openMakerFromButton();}
-
-// -- IndexedDB: binary avatar is kept separately from profile JSON --------------------------------
-function openDB(){return new Promise((resolve,reject)=>{const req=indexedDB.open(DB_NAME,1);req.onupgradeneeded=()=>{const db=req.result;if(!db.objectStoreNames.contains(DB_STORE))db.createObjectStore(DB_STORE);};req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});}
-async function putAvatarBlob(blob){const db=await openDB();return new Promise((resolve,reject)=>{const tx=db.transaction(DB_STORE,'readwrite');tx.objectStore(DB_STORE).put(blob,'avatar.vrm');tx.oncomplete=()=>{db.close();resolve();};tx.onerror=()=>{db.close();reject(tx.error);};});}
-async function getAvatarBlob(){const db=await openDB();return new Promise((resolve,reject)=>{const tx=db.transaction(DB_STORE,'readonly');const req=tx.objectStore(DB_STORE).get('avatar.vrm');req.onsuccess=()=>{db.close();resolve(req.result||null);};req.onerror=()=>{db.close();reject(req.error);};});}
-async function deleteAvatarBlob(){const db=await openDB();return new Promise((resolve,reject)=>{const tx=db.transaction(DB_STORE,'readwrite');tx.objectStore(DB_STORE).delete('avatar.vrm');tx.oncomplete=()=>{db.close();resolve();};tx.onerror=()=>{db.close();reject(tx.error);};});}
-async function restoreAvatar(){try{const blob=await getAvatarBlob();if(blob){savedAvatarFile=blob;state.avatarSaved=true;}}catch(e){console.warn('Avatar restore skipped',e);}}
-
-// -- Share outputs ----------------------------------------------------------------------------
 function makeShareCanvas(){
- const c=document.createElement('canvas');c.width=1200;c.height=1500;const ctx=c.getContext('2d');
- const grad=ctx.createLinearGradient(0,0,1200,1500);grad.addColorStop(0,'#542035');grad.addColorStop(.58,'#8a4c60');grad.addColorStop(1,'#d7aaa1');ctx.fillStyle=grad;ctx.fillRect(0,0,c.width,c.height);
- for(let i=0;i<12;i++){ctx.beginPath();ctx.arc(100+(i*197)%1000,100+(i*263)%1300,24+(i%4)*17,0,Math.PI*2);ctx.strokeStyle='rgba(255,255,255,.15)';ctx.lineWidth=2;ctx.stroke();}
- ctx.strokeStyle='rgba(255,255,255,.45)';ctx.lineWidth=2;ctx.beginPath();ctx.arc(600,550,315,0,Math.PI*2);ctx.stroke();ctx.beginPath();ctx.arc(600,550,360,0,Math.PI*2);ctx.stroke();
- ctx.fillStyle='#f6e7e0';ctx.font='bold 28px Arial';ctx.textAlign='center';ctx.fillText('SHISEIDO BEAUTY COMPANION',600,105);
- ctx.fillStyle='#fff';ctx.font='64px Georgia';ctx.fillText(`${state.name}'s`,600,220);ctx.font='76px Georgia';ctx.fillText('Beauty Universe',600,310);
- ctx.fillStyle='rgba(255,255,255,.94)';ctx.beginPath();ctx.arc(600,570,210,0,Math.PI*2);ctx.fill();
- const portrait=document.getElementById('passportCanvas')||document.getElementById('avatarCanvas');
- if(portrait){try{ctx.save();ctx.beginPath();ctx.arc(600,570,202,0,Math.PI*2);ctx.clip();ctx.drawImage(portrait,390,360,420,430);ctx.restore();}catch{ctx.fillStyle='#6b354b';ctx.font='bold 145px Georgia';ctx.fillText(state.quizDone?scoreSignature()[2]:'✦',600,625);}}else{ctx.fillStyle='#6b354b';ctx.font='bold 145px Georgia';ctx.fillText(state.quizDone?scoreSignature()[2]:'✦',600,625);}
- ctx.fillStyle='#f5d8cd';ctx.font='bold 27px Arial';ctx.fillText('YOUR BEAUTY SIGNATURE',600,885);
- ctx.fillStyle='#fff';ctx.font='66px Georgia';ctx.fillText(state.quizDone?scoreSignature()[0]:'A story in progress',600,980);
- ctx.fillStyle='#f5e7df';ctx.font='28px Arial';wrapText(ctx,state.quizDone?scoreSignature()[1]:'Explore skincare, makeup, colour and self-expression — on your own terms.',600,1050,850,42);
- ctx.fillStyle='#fff';ctx.font='bold 35px Arial';ctx.fillText('#CantikGakHarusSama',600,1330);
- ctx.fillStyle='#f4d9d0';ctx.font='20px Arial';ctx.fillText('BEDA WAJAH, SAMA BERHARGANYA.',600,1380);
- return c;
+ const c=document.createElement('canvas');c.width=1080;c.height=1350;const ctx=c.getContext('2d');
+ const g=ctx.createLinearGradient(0,0,1080,1350);g.addColorStop(0,'#5d3551');g.addColorStop(.55,'#9c6680');g.addColorStop(1,'#dfb3bd');ctx.fillStyle=g;ctx.fillRect(0,0,1080,1350);
+ for(let i=0;i<18;i++){ctx.beginPath();ctx.arc(90+(i*173)%900,100+(i*211)%1100,18+(i%4)*13,0,Math.PI*2);ctx.strokeStyle='#ffffff22';ctx.lineWidth=2;ctx.stroke();}
+ ctx.textAlign='center';ctx.fillStyle='#f7e4eb';ctx.font='bold 25px Arial';ctx.fillText('SHISEIDO BEAUTY COMPANION',540,95);
+ ctx.fillStyle='#fff';ctx.font='72px Georgia';ctx.fillText(`${state.profile.name}’s`,540,230);ctx.font='82px Georgia';ctx.fillText('Beauty Passport',540,325);
+ const avatarGradient=ctx.createLinearGradient(350,400,730,830);avatarGradient.addColorStop(0,state.avatar.skin);avatarGradient.addColorStop(1,state.avatar.hair);
+ ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(540,635,205,0,Math.PI*2);ctx.fill();ctx.fillStyle=avatarGradient;ctx.beginPath();ctx.arc(540,620,148,0,Math.PI*2);ctx.fill();
+ ctx.fillStyle=state.avatar.hair;ctx.beginPath();ctx.ellipse(540,535,146,90,0,Math.PI,Math.PI*2);ctx.fill();
+ ctx.fillStyle=state.avatar.eyes;ctx.beginPath();ctx.arc(485,625,13,0,Math.PI*2);ctx.arc(595,625,13,0,Math.PI*2);ctx.fill();ctx.fillStyle=state.avatar.lip;ctx.beginPath();ctx.ellipse(540,690,35,10,0,0,Math.PI*2);ctx.fill();
+ ctx.fillStyle='#fff';ctx.font='bold 28px Arial';ctx.fillText('YOUR BEAUTY STORY',540,930);
+ ctx.font='40px Georgia';ctx.fillText(state.skincare.done?'Skincare explorer':'A story in progress',540,1010);ctx.font='32px Georgia';ctx.fillText(state.makeup.done?'Makeup expressionist':'',540,1065);
+ ctx.font='bold 35px Arial';ctx.fillText('#CantikGakHarusSama',540,1235);ctx.font='21px Arial';ctx.fillText('BEDA WAJAH, SAMA BERHARGANYA.',540,1280);return c;
 }
-function wrapText(ctx,text,x,y,maxWidth,lineHeight){let words=String(text).split(' '),line='',yy=y;for(let n=0;n<words.length;n++){const test=line+words[n]+' ';if(ctx.measureText(test).width>maxWidth&&n>0){ctx.fillText(line.trim(),x,yy);line=words[n]+' ';yy+=lineHeight;}else line=test;}ctx.fillText(line.trim(),x,yy);}
-function downloadBlob(blob,filename){const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(url),2500);}
-function downloadPNG(){const c=makeShareCanvas();c.toBlob(blob=>{if(blob){downloadBlob(blob,'beauty-passport.png');addXP(10,'share');toast('Your share card is ready ✦');}},'image/png');}
-async function downloadWebM(){
- if(!window.MediaRecorder||!HTMLCanvasElement.prototype.captureStream){toast('This browser does not support local video export. Download the PNG card instead.');return;}
- const c=makeShareCanvas(),ctx=c.getContext('2d');const stream=c.captureStream(30);let mime='video/webm;codecs=vp9';if(!MediaRecorder.isTypeSupported(mime))mime='video/webm';
- let recorder;try{recorder=new MediaRecorder(stream,{mimeType:mime});}catch{toast('WebM export is unavailable in this browser.');return;}
- const chunks=[];recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data);};recorder.onstop=()=>{downloadBlob(new Blob(chunks,{type:'video/webm'}),'beauty-passport.webm');stream.getTracks().forEach(t=>t.stop());addXP(15,'share');toast('Your short video is ready ✦');};
- recorder.start();let t=0;const start=performance.now();const animate=()=>{t=(performance.now()-start)/1000;ctx.save();const pulse=1+Math.sin(t*2.4)*.015;ctx.translate(600,570);ctx.scale(pulse,pulse);ctx.translate(-600,-570);ctx.beginPath();ctx.arc(600,570,210+Math.sin(t*2)*9,0,Math.PI*2);ctx.strokeStyle='rgba(255,255,255,.75)';ctx.lineWidth=5;ctx.stroke();ctx.restore();if(t<5.5)requestAnimationFrame(animate);else if(recorder.state!=='inactive')recorder.stop();};animate();
+function downloadBlob(blob,name){const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);}
+function downloadPNG(){makeShareCanvas().toBlob(blob=>blob&&downloadBlob(blob,'beauty-passport.png'),'image/png');addPoints(10,'Storyteller');toast(t('copied'));}
+function downloadVideo(){
+ if(!window.MediaRecorder||!HTMLCanvasElement.prototype.captureStream){toast('WebM export is not supported in this browser.');return;}
+ const c=makeShareCanvas(),ctx=c.getContext('2d'),stream=c.captureStream(24);let mime=MediaRecorder.isTypeSupported('video/webm;codecs=vp9')?'video/webm;codecs=vp9':'video/webm';let recorder;
+ try{recorder=new MediaRecorder(stream,{mimeType:mime});}catch{toast('WebM export is unavailable.');return;}
+ const chunks=[];recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data);};recorder.onstop=()=>{downloadBlob(new Blob(chunks,{type:'video/webm'}),'beauty-passport.webm');stream.getTracks().forEach(x=>x.stop());addPoints(15,'Storyteller');};recorder.start();const start=performance.now();const draw=()=>{const elapsed=(performance.now()-start)/1000;const s=1+Math.sin(elapsed*2.4)*.012;ctx.save();ctx.translate(540,635);ctx.scale(s,s);ctx.translate(-540,-635);ctx.strokeStyle='#ffffffaa';ctx.lineWidth=6;ctx.beginPath();ctx.arc(540,635,210+Math.sin(elapsed*2)*8,0,Math.PI*2);ctx.stroke();ctx.restore();if(elapsed<5)requestAnimationFrame(draw);else recorder.state!=='inactive'&&recorder.stop();};draw();
 }
 
-// -- Event delegation -------------------------------------------------------------------------
-document.addEventListener('click', async e=>{
- const pageBtn=e.target.closest('[data-page]');if(pageBtn){setPage(pageBtn.dataset.page);return;}
- const go=e.target.closest('[data-go]');if(go){setPage(go.dataset.go);return;}
- const journey=e.target.closest('[data-journey]');if(journey){state.journey=journey.dataset.journey;persist();render();return;}
- const look=e.target.closest('[data-look]');if(look){state.look=look.dataset.look;persist();render();toast(state.look==='harmony'?'Harmony selected ✦':'Opposites Attract selected ✦');return;}
- const answer=e.target.closest('[data-answer]');if(answer){const q=activeQuestions()[quizIndex];const val=answer.dataset.answer;if(q.multi){const arr=quizDraft[q.id]||[];quizDraft[q.id]=arr.includes(val)?arr.filter(x=>x!==val):[...arr,val];}else quizDraft[q.id]=val;state.answers={...quizDraft};state.quizIndex=quizIndex;persist();render();return;}
+// --- Render routing ---------------------------------------------------------------------------------
+function render() {
+  updateChrome();destroyAvatarRuntime();
+  if (bioEditing) { main.innerHTML=renderBioStep(); return; }
+  if (!state.completed) {
+    const step=Number(state.pipelineStep||0);
+    if (step<4) { bioIndex=step;main.innerHTML=renderBioStep();return; }
+    if (step===4) { state.page='avatar';main.innerHTML=avatarPage();initAvatar();return; }
+    if (step===5) { quizKind='skincare';quizIndex=state.skincare.index||0;main.innerHTML=renderQuizPage('skincare',true);return; }
+    if (step===6) { quizKind='makeup';quizIndex=state.makeup.index||0;main.innerHTML=renderQuizPage('makeup',true);return; }
+    if (step>=7) { main.innerHTML=finishPage();return; }
+  }
+  const page=state.page||'home';
+  const map={home:homePage,profile:profilePage,avatar:avatarPage,skincare:()=>renderQuizPage('skincare'),makeup:()=>renderQuizPage('makeup'),palette:palettePage,products:productsPage,passport:passportPage};
+  if (page==='avatar') {main.innerHTML=avatarPage();initAvatar();return;}
+  if (page==='skincare'||page==='makeup') {quizKind=page;quizIndex=state[page].index||0;main.innerHTML=renderQuizPage(page);return;}
+  main.innerHTML=(map[page]||homePage)();
+}
+
+// --- Events -----------------------------------------------------------------------------------------
+document.addEventListener('click', e=>{
+ const page=e.target.closest('[data-page]');if(page&&state.completed){if(page.dataset.page==='skincare'||page.dataset.page==='makeup'){quizIndex=0;state[page.dataset.page].index=0;}setPage(page.dataset.page);return;}
+ const bioOpt=e.target.closest('[data-bio-option]');if(bioOpt){state.profile.lifestyle=bioOpt.dataset.bioOption;persist();render();return;}
+ if(e.target.closest('#bioNext')){saveBioAndContinue();return;}
+ if(e.target.closest('#bioSkip')){saveBioAndContinue(true);return;}
+ if(e.target.closest('#saveAvatar')){
+  if(!state.badges.includes('Muse Maker')) addPoints(20,'Muse Maker');
+  if(!state.completed){state.pipelineStep=5;state.page='skincare';state.skincare.index=0;persist();render();}
+  else{persist();toast(t('avatarSaved'));}
+  return;
+ }
+ if(e.target.closest('#resetAvatar')){state.avatar={...DEFAULT_AVATAR};persist();render();toast(state.language==='id'?'Avatar direset.':'Avatar reset.');return;}
+ if(e.target.closest('#randomAvatar')){randomizeAvatar();return;}
+ if(e.target.closest('#toggleGlasses')){state.avatar.glasses=!state.avatar.glasses;persist();render();return;}
+ if(e.target.closest('#toggleEarrings')){state.avatar.earrings=!state.avatar.earrings;persist();render();return;}
+ const hs=e.target.closest('[data-hair-style]');if(hs){state.avatar.hairStyle=hs.dataset.hairStyle;persist();render();return;}
+ const ac=e.target.closest('[data-avatar-color]');if(ac){const key=ac.dataset.avatarColor;state.avatar[key]=ac.dataset.color;persist();render();return;}
+ const ans=e.target.closest('[data-quiz-answer]');if(ans){const questions=Q[quizKind];const q=questions[quizIndex];const val=ans.dataset.quizAnswer;let current=state[quizKind].answers[q.id]??(q.multi?[]:'');if(q.multi){current=current.includes(val)?current.filter(x=>x!==val):[...current,val];}else current=val;state[quizKind].answers[q.id]=current;state[quizKind].index=quizIndex;persist();render();return;}
+ if(e.target.closest('#quizBack')){quizIndex=Math.max(0,quizIndex-1);state[quizKind].index=quizIndex;persist();render();return;}
+ if(e.target.closest('#quizNext')){const questions=Q[quizKind],q=questions[quizIndex],v=state[quizKind].answers[q.id];if(!v||(Array.isArray(v)&&!v.length))return;if(quizIndex<questions.length-1){quizIndex++;state[quizKind].index=quizIndex;persist();render();}else finishQuiz(quizKind);return;}
+ if(e.target.closest('#finishJourney')){state.completed=true;state.pipelineStep=8;state.page='home';addPoints(25,'Journey Starter');persist();render();toast(state.language==='id'?'Perjalanan dimulai!':'Your journey begins!');return;}
+ if(e.target.closest('#editBio')){bioEditing=true;bioIndex=0;render();return;}
+ if(e.target.closest('#savePalette')){state.palettes.push({...state.palette,name:`Palette ${state.palettes.length+1}`});addPoints(10,'Colour Collector');persist();render();return;}
+ if(e.target.closest('#rotateHue')){state.palette.h=(state.palette.h+30)%360;persist();render();return;}
+ if(e.target.closest('#randomPalette')){state.palette={h:Math.floor(Math.random()*360),s:25+Math.floor(Math.random()*75),l:25+Math.floor(Math.random()*55),a:60+Math.floor(Math.random()*41)};persist();render();return;}
+ const pl=e.target.closest('[data-palette-load]');if(pl){state.palette={...state.palettes[Number(pl.dataset.paletteLoad)]};persist();render();return;}
  const filter=e.target.closest('[data-filter]');if(filter){productFilter=filter.dataset.filter;render();return;}
- const saveProd=e.target.closest('[data-save-product]');if(saveProd){const id=saveProd.dataset.saveProduct;const removing=state.savedProducts.includes(id);state.savedProducts=removing?state.savedProducts.filter(x=>x!==id):[...state.savedProducts,id];if(!removing)addXP(5,'products');persist();render();toast('Product cabinet updated');return;}
- const savedPal=e.target.closest('[data-saved-palette]');if(savedPal){state.palette={...state.palettes[Number(savedPal.dataset.savedPalette)]};persist();render();return;}
- const maker=e.target.closest('#openAvatarMaker');if(maker){requestMaker();return;}
- if(e.target.closest('#skipAvatar')){state.avatarSetupDone=true;state.onboarded=true;setPage('home');return;}
- if(e.target.closest('#enterWorld')){state.avatarSetupDone=true;state.onboarded=true;state.page='home';addXP(10,'');persist();render();toast(`Welcome to your universe, ${state.name} ✦`);return;}
- if(e.target.closest('#avatarSurprise')){toast('Try a bold hairstyle, a colour you rarely wear, and an outfit that feels playful.');return;}
- if(e.target.closest('#deleteAvatar')){if(confirm('Remove the saved 3D avatar from this browser?')){await deleteAvatarBlob();state.avatarSaved=false;currentVRM=null;savedAvatarFile=null;persist();render();toast('Saved avatar removed.');}return;}
- if(e.target.closest('#quizBack')){quizIndex=Math.max(0,quizIndex-1);state.quizIndex=quizIndex;persist();render();return;}
- if(e.target.closest('#quizNext')){const qs=activeQuestions();const q=qs[quizIndex];const a=quizDraft[q.id];if(!a||(Array.isArray(a)&&!a.length))return;if(quizIndex<qs.length-1){quizIndex++;state.quizIndex=quizIndex;persist();render();}else{state.answers={...quizDraft};const firstCompletion=!state.quizDone;state.quizDone=true;quizIndex=qs.length;state.quizIndex=quizIndex;if(firstCompletion)addXP(120,'quiz');else persist();render();}return;}
- if(e.target.closest('#turnCard')){document.getElementById('fortuneCard')?.classList.add('revealed');return;}
- if(e.target.closest('#retakeQuiz')){quizIndex=0;state.quizIndex=0;quizDraft={...state.answers};setPage('quiz');return;}
- if(e.target.closest('#fortuneCard')){document.getElementById('fortuneCard')?.classList.toggle('revealed');return;}
- if(e.target.closest('#acceptFortune')){state.answers={...quizDraft};state.quizDone=true;persist();setPage('passport');toast('Your Beauty Signature has been saved.');return;}
- if(e.target.closest('#rotatePalette')){state.palette.h=(state.palette.h+30)%360;persist();render();return;}
- if(e.target.closest('#randomPalette')){state.palette={h:Math.floor(Math.random()*360),s:35+Math.floor(Math.random()*65),l:25+Math.floor(Math.random()*55),a:65+Math.floor(Math.random()*36)};persist();render();return;}
- if(e.target.closest('#savePalette')){state.palettes.push({...state.palette,name:`Colour story ${state.palettes.length+1}`});addXP(10,'palette');persist();render();toast('Colour story saved ✦');return;}
- if(e.target.closest('#resetPalette')){state.palette={...defaults.palette};persist();render();return;}
+ const save=e.target.closest('[data-save-product]');if(save){const id=save.dataset.saveProduct;state.savedProducts=state.savedProducts.includes(id)?state.savedProducts.filter(x=>x!==id):[...state.savedProducts,id];persist();render();toast(t('saved'));return;}
  if(e.target.closest('#downloadCard')){downloadPNG();return;}
- if(e.target.closest('#downloadVideo')){downloadWebM();return;}
- if(e.target.closest('#clearData')){if(confirm('Clear your profile, quiz answers, palettes, saved products and avatar from this browser? This cannot be undone.')){localStorage.removeItem(STORAGE_KEY);await deleteAvatarBlob().catch(()=>{});state={...defaults};currentVRM=null;savedAvatarFile=null;quizDraft={};quizIndex=0;render();toast('Your local data has been cleared.');}return;}
+ if(e.target.closest('#downloadVideo')){downloadVideo();return;}
+ if(e.target.closest('#clearData')){if(confirm(t('confirmClear'))){localStorage.removeItem(STORAGE_KEY);state=clone(DEFAULT_STATE);bioIndex=0;bioEditing=false;quizIndex=0;productFilter='all';render();toast(state.language==='id'?'Data lokal dihapus.':'Local data cleared.');}return;}
 });
 
-document.addEventListener('submit',e=>{
- if(e.target.id==='nameForm'){e.preventDefault();const input=e.target.displayName;const name=input.value.trim();if(!name){input.focus();return;}state.name=name.slice(0,24);state.avatarSetupDone=false;state.onboarded=false;persist();addXP(5,'');render();return;}
-});
 document.addEventListener('input',e=>{
- if(e.target.id==='productSearch'){productSearch=e.target.value;const grid=document.getElementById('productGrid');if(grid)grid.innerHTML=productCards();return;}
- const key=e.target.dataset.palette;if(key){state.palette[key]=Number(e.target.value);const out=e.target.parentElement.querySelector('output');if(out)out.textContent=e.target.value+(key==='h'?'°':'%');const p=state.palette;const wheel=document.getElementById('colorWheel');if(wheel)wheel.style.background=`conic-gradient(from ${p.h}deg,#ef4444,#eab308,#22c55e,#06b6d4,#3b82f6,#8b5cf6,#ec4899,#ef4444)`;const preview=document.querySelector('.palette-preview');if(preview)preview.innerHTML=[p.h,(p.h+28)%360,(p.h+180)%360,(p.h+330)%360].map((h,i)=>`<i style="background:${hsl(h,p.s,i===2?Math.max(10,p.l-12):i===1?Math.min(90,p.l+13):p.l,p.a/100)}"></i>`).join('');const title=document.querySelector('.wheel-card b');if(title)title.textContent=hsl(p.h,p.s,p.l,p.a/100).toUpperCase();persist();}
+ const range=e.target.closest('[data-avatar-range]');if(range){const key=range.dataset.avatarRange;state.avatar[key]=Number(range.value);const out=range.parentElement.querySelector('output');if(out)out.textContent=Number(range.value).toFixed(2);persist();rebuildAvatarSoon();return;}
+ const pal=e.target.closest('[data-palette]');if(pal){state.palette[pal.dataset.palette]=Number(pal.value);const out=pal.parentElement.querySelector('output');if(out)out.textContent=pal.dataset.palette==='h'?`${pal.value}°`:`${pal.value}%`;const p=state.palette;const color=`hsla(${p.h},${p.s}%,${p.l}%,${p.a/100})`;const mainColor=document.getElementById('paletteMainColor');if(mainColor)mainColor.style.background=color;const swatches=document.getElementById('paletteSwatchPreview');if(swatches){const shades=[0,30,180,330].map((x,i)=>`hsla(${(p.h+x)%360},${p.s}%,${Math.max(15,Math.min(90,p.l+(i===1?14:i===2?-12:0)))}%,${p.a/100})`);[...swatches.children].forEach((el,i)=>el.style.background=shades[i]);}persist();return;}
+ if(e.target.id==='productSearch'){productSearch=e.target.value;const page=document.getElementById('catalogueGrid');if(page)page.innerHTML=productCards(productList());}
 });
 
-// Startup: restore VRM locally before rendering the current route.
-await restoreAvatar();
-if(!state.onboarded) state.page='home';
+document.addEventListener('change',e=>{
+ if(e.target.id==='bioValue' && BIO_STEPS[bioIndex]?.field==='age'){state.profile.age=e.target.value;persist();}
+});
+
+document.addEventListener('click',e=>{
+ if(e.target.closest('#langToggle')){state.language=state.language==='id'?'en':'id';persist();render();return;}
+ if(e.target.closest('#themeToggle')){state.theme=state.theme==='dark'?'light':'dark';persist();render();return;}
+});
+
+document.addEventListener('keydown',e=>{
+ if(e.key==='Enter'&&document.activeElement?.id==='bioValue'&&BIO_STEPS[bioIndex]?.type==='text'){e.preventDefault();saveBioAndContinue();}
+});
+
+// Restore the pipeline position and render the current step. A visitor may refresh without losing progress.
+if(!state.completed){bioIndex=Math.max(0,Math.min(3,state.pipelineStep||0));}
 render();
