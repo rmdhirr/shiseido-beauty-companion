@@ -1,22 +1,31 @@
 let THREE = null;
+let HUMANFORGE = null;
 try { THREE = await import('three'); }
-catch (error) { console.warn('Three.js did not load; the editor will show its lightweight fallback.', error); }
+catch (error) { console.warn('Three.js did not load.', error); }
+try { HUMANFORGE = await import('humanforge/human'); }
+catch (error) { console.warn('HumanForge did not load; the face studio will show a diagnostic message.', error); }
 
 const main = document.getElementById('main');
 const nav = document.getElementById('topNav');
 const toastEl = document.getElementById('toast');
 const CATALOGUE = window.BEAUTY_CATALOGUE || [];
-const STORAGE_KEY = 'shiseidoBeautyCompanion.v3';
-const OLD_KEY = 'shiseidoBeautyCompanion.v2';
-const DEFAULT_AVATAR = {
-  skin: '#b9785e', hair: '#35262d', eyes: '#4a3029', outfit: '#87546c', lip: '#a94e64', blush: '#ce777c',
-  hairStyle: 'bob', face: 1, head: 1, body: 1, eyesize: 1, makeup: 0.35, glasses: false, earrings: true
+const STORAGE_KEY = 'shiseidoBeautyCompanion.v4';
+const OLD_KEY = 'shiseidoBeautyCompanion.v3';
+const LEGACY_KEY = 'shiseidoBeautyCompanion.v2';
+const HUMAN_ASSET_ROOT = 'https://cdn.jsdelivr.net/gh/abdulrehman043/humanforge@v0.5.0/assets/human';
+const DEFAULT_HUMAN_CONFIG = {
+  gender: 0, age: 0.15, muscle: 0.45, weight: 0.5, height: 0.5, proportions: 0.5,
+  cupSize: 0.5, firmness: 0.5, african: 0.08, asian: 0.82, caucasian: 0.10,
+  detail: {}, skin: 'young_asian_female', skinTint: '#ffffff', eyes: 'brownlight',
+  eyebrows: 'eyebrow002', eyebrowColor: '#302018', eyelashes: 'eyelashes02',
+  hair: 'long01', hairColor: '#302018', clothes: ['female_casualsuit01']
 };
+const DEFAULT_AVATAR = { humanConfig: JSON.parse(JSON.stringify(DEFAULT_HUMAN_CONFIG)), humanSection: 'face', done: false };
 const DEFAULT_STATE = {
   profile: { name: '', age: '', city: '', lifestyle: '' },
   avatar: { ...DEFAULT_AVATAR },
   skincare: { answers: {}, done: false },
-  makeup: { answers: {}, done: false },
+  makeup: { answers: {}, done: false, look: { lip:'#9b3d62', blush:'#c9798d', shadow:'#8d6b90', intensity:72, eyes:true, cheeks:true, lips:true } },
   pipelineStep: 0, completed: false, page: 'home', language: 'id', theme: 'light',
   xp: 0, badges: [], savedProducts: [], palette: { h: 338, s: 38, l: 63, a: 100 }, palettes: [],
   createdAt: new Date().toISOString()
@@ -26,14 +35,11 @@ function loadState() {
   try {
     const current = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
     if (current) return mergeState(current);
-    const old = JSON.parse(localStorage.getItem(OLD_KEY) || 'null');
+    const old = JSON.parse(localStorage.getItem(OLD_KEY) || localStorage.getItem(LEGACY_KEY) || 'null');
     if (old) {
-      const migrated = clone(DEFAULT_STATE);
-      migrated.profile.name = old.name || '';
-      migrated.xp = Number(old.xp || 0);
+      const migrated = mergeState(old);
       migrated.language = old.language === 'en' ? 'en' : 'id';
-      migrated.theme = old.theme || 'light';
-      migrated.page = 'home';
+      migrated.page = old.completed ? 'home' : (old.page || 'home');
       return migrated;
     }
   } catch (e) { console.warn('Could not restore local profile.', e); }
@@ -43,8 +49,12 @@ function mergeState(raw) {
   const s = clone(DEFAULT_STATE);
   s.profile = { ...s.profile, ...(raw.profile || {}) };
   s.avatar = { ...s.avatar, ...(raw.avatar || {}) };
+  const incomingHuman = raw.avatar?.humanConfig || {};
+  s.avatar.humanConfig = { ...s.avatar.humanConfig, ...incomingHuman,
+    detail: { ...s.avatar.humanConfig.detail, ...(incomingHuman.detail || {}) },
+    clothes: incomingHuman.clothes ? [...incomingHuman.clothes] : [...s.avatar.humanConfig.clothes] };
   s.skincare = { ...s.skincare, ...(raw.skincare || {}) };
-  s.makeup = { ...s.makeup, ...(raw.makeup || {}) };
+  s.makeup = { ...s.makeup, ...(raw.makeup || {}), answers: { ...s.makeup.answers, ...(raw.makeup?.answers || {}) }, look: { ...s.makeup.look, ...(raw.makeup?.look || {}) } };
   for (const k of Object.keys(s)) if (!['profile','avatar','skincare','makeup'].includes(k) && raw[k] !== undefined) s[k] = raw[k];
   if (!s.profile.name && raw.name) s.profile.name = raw.name;
   return s;
@@ -58,9 +68,22 @@ let bioIndex = 0;
 let bioEditing = false;
 let productFilter = 'all';
 let productSearch = '';
-let avatarRuntime = null;
-let avatarBuildQueued = false;
-let avatarBuildTimer = null;
+let humanPkg = null;
+let humanPkgPromise = null;
+let humanAvatar = null;
+let humanAvatarPromise = null;
+let humanAppliedConfig = '';
+let humanViewerGeneration = 0;
+let humanEditor = null;
+let humanStage = null;
+let humanSection = state.avatar.humanSection || 'face';
+let humanPreviewMode = 'base';
+let humanConfigTimer = null;
+let humanMakeupDecalModule = null;
+let humanBumpTexture = null;
+let humanSkinSourceTexture = null;
+let humanEvenSkinTexture = null;
+let humanAssetError = null;
 
 const TEXT = {
   id: {
@@ -227,7 +250,7 @@ const Q = {
  skincare: [
   {id:'feel',title:'skinQ1',desc:'skinQ1d',multi:false,opts:[['dry','🏜️','Dry or tight','Kering / terasa tertarik'],['oily','💧','Oily or shiny','Berminyak / mudah mengilap'],['combo','🌗','Combination','Kombinasi'],['normal','🌿','Mostly balanced','Cenderung seimbang'],['sensitive','🪷','Easily reactive','Mudah bereaksi']]},
   {id:'concerns',title:'skinQ2',desc:'skinQ2d',multi:true,opts:[['dehydration','💦','Dehydration','Kulit terasa kurang lembap'],['texture','🫧','Uneven texture','Tekstur tidak merata'],['breakouts','🌱','Breakouts','Jerawat / breakout'],['redness','🌸','Redness or discomfort','Kemerahan / tidak nyaman'],['pores','🔎','Visible pores','Tampilan pori'],['dullness','✨','Dull-looking skin','Kulit tampak kusam'],['none','🤍','Nothing specific','Tidak ada fokus khusus']]},
-  {id:'goal',title:'skinQ3',desc:'skinQ3d',multi:false,opts:[['hydrate','💧','Comfort and hydration','Kenyamanan dan hidrasi'],['calm','🌿','A calmer-feeling routine','Rutinitas yang terasa menenangkan'],['clean','🫧','A fresh, clean finish','Rasa bersih dan segar'],['sun','☀️','Daily sun-care consistency','Konsistensi sun-care harian'],['simple','🕊️','A simpler routine','Rutinitas yang lebih sederhana']]},
+  {id:'goal',title:'skinQ3',desc:'skinQ3d',multi:true,opts:[['hydrate','💧','Comfort and hydration','Kenyamanan dan hidrasi'],['calm','🌿','A calmer-feeling routine','Rutinitas yang terasa menenangkan'],['clean','🫧','A fresh, clean finish','Rasa bersih dan segar'],['sun','☀️','Daily sun-care consistency','Konsistensi sun-care harian'],['simple','🕊️','A simpler routine','Rutinitas yang lebih sederhana']]},
   {id:'time',title:'skinQ4',desc:'skinQ4d',multi:false,opts:[['quick','⚡','Around 2 minutes','Sekitar 2 menit'],['medium','⏳','5–10 minutes','5–10 menit'],['slow','🧖','I enjoy a longer ritual','Suka ritual yang lebih panjang']]},
   {id:'sun',title:'skinQ5',desc:'skinQ5d',multi:false,opts:[['often','🌞','Most days','Hampir setiap hari'],['sometimes','🌤️','A few days a week','Beberapa hari seminggu'],['rare','🏠','Rarely','Jarang']]},
   {id:'texture',title:'skinQ6',desc:'skinQ6d',multi:false,opts:[['watery','💧','Watery and light','Cair dan ringan'],['serum','🪄','Silky serum','Serum yang lembut'],['cream','☁️','Creamy and cushiony','Krim yang rich dan nyaman'],['foam','🫧','Foamy / fresh','Berbusa / terasa segar'],['any','🌈','Open to anything','Terbuka untuk mencoba']]}
@@ -235,8 +258,8 @@ const Q = {
  makeup: [
   {id:'finish',title:'mkQ1',desc:'mkQ1d',multi:false,opts:[['dewy','💧','Dewy','Glowy dan lembap'],['matte','🪞','Soft matte','Matte lembut'],['radiant','✨','Radiant','Bercahaya'],['satin','🌷','Satin','Satin'],['mix','🎨','A mix, depending on mood','Sesuai suasana hati']]},
   {id:'style',title:'mkQ2',desc:'mkQ2d',multi:false,opts:[['natural','🌿','Fresh and natural','Fresh dan natural'],['minimal','🕊️','Minimal and polished','Minimal dan rapi'],['romantic','🌹','Soft romantic','Romantis lembut'],['bold','🔥','Bold and expressive','Bold dan ekspresif'],['experimental','🪩','Experimental','Eksperimental']]},
-  {id:'focus',title:'mkQ3',desc:'mkQ3d',multi:false,opts:[['base','🎭','Base and complexion','Base dan complexion'],['eyes','👁️','Eyes','Mata'],['cheeks','🌸','Cheeks','Pipi'],['lips','💋','Lips','Bibir'],['all','💄','The full look','Full look']]},
-  {id:'colour',title:'mkQ4',desc:'mkQ4d',multi:false,opts:[['harmony','🪷','Colours that blend together','Warna yang saling menyatu'],['contrast','⚡','Unexpected colour contrast','Kontras warna yang tak terduga'],['mono','🍇','Monochrome colour stories','Palet monokrom'],['seasonal','🍂','I follow my mood','Mengikuti suasana hati']]},
+  {id:'focus',title:'mkQ3',desc:'mkQ3d',multi:true,opts:[['base','🎭','Base and complexion','Base dan complexion'],['eyes','👁️','Eyes','Mata'],['cheeks','🌸','Cheeks','Pipi'],['lips','💋','Lips','Bibir'],['all','💄','The full look','Full look']]},
+  {id:'colour',title:'mkQ4',desc:'mkQ4d',multi:true,opts:[['harmony','🪷','Colours that blend together','Warna yang saling menyatu'],['contrast','⚡','Unexpected colour contrast','Kontras warna yang tak terduga'],['mono','🍇','Monochrome colour stories','Palet monokrom'],['seasonal','🍂','I follow my mood','Mengikuti suasana hati']]},
   {id:'coverage',title:'mkQ5',desc:'mkQ5d',multi:false,opts:[['sheer','🫧','Sheer / light','Tipis / ringan'],['medium','🌷','Medium','Medium'],['full','🎬','Full coverage','Full coverage'],['none','🤍','I often skip base products','Sering tanpa base']]},
   {id:'feeling',title:'mkQ6',desc:'mkQ6d',multi:false,opts:[['play','🎨','Playful and creative','Playful dan kreatif'],['confident','✨','Confident','Percaya diri'],['comfortable','☁️','Comfortable in my own skin','Nyaman dengan diri sendiri'],['different','🪩','Free to be different','Bebas menjadi berbeda']]}
  ]
@@ -247,25 +270,44 @@ function questionText(option, field) {
 }
 function activeQuiz() { return Q[quizKind]; }
 function selectedValue(question) { return state[quizKind].answers[question.id] ?? (question.multi ? [] : ''); }
+function makeupLabMarkup(compact=false){
+ const look=state.makeup.look||DEFAULT_STATE.makeup.look;
+ return `<div class="makeup-lab ${compact?'compact':''}"><div class="makeup-lab-head"><div><div class="eyebrow">${state.language==='id'?'MAKEUP PREVIEW LAB':'MAKEUP PREVIEW LAB'}</div><strong>${state.language==='id'?'Atur warna dan intensitas':'Adjust colour and intensity'}</strong></div><span class="pill">LIVE</span></div><div class="makeup-lab-colours"><label>${state.language==='id'?'Bibir':'Lips'}<input type="color" value="${look.lip}" data-makeup-look="lip"></label><label>${state.language==='id'?'Pipi':'Cheeks'}<input type="color" value="${look.blush}" data-makeup-look="blush"></label><label>${state.language==='id'?'Mata':'Eyes'}<input type="color" value="${look.shadow}" data-makeup-look="shadow"></label></div><div class="makeup-intensity"><label>${state.language==='id'?'Intensitas makeup':'Makeup intensity'} <output>${look.intensity}%</output></label><input type="range" min="0" max="100" value="${look.intensity}" data-makeup-look="intensity"></div><div class="makeup-zones"><button class="chip ${look.eyes?'selected':''}" data-makeup-zone="eyes">${state.language==='id'?'Mata':'Eyes'} ${look.eyes?'✓':''}</button><button class="chip ${look.cheeks?'selected':''}" data-makeup-zone="cheeks">${state.language==='id'?'Pipi':'Cheeks'} ${look.cheeks?'✓':''}</button><button class="chip ${look.lips?'selected':''}" data-makeup-zone="lips">${state.language==='id'?'Bibir':'Lips'} ${look.lips?'✓':''}</button></div></div>`;
+}
 function renderQuizPage(kind, pipeline=false) {
   quizKind = kind;
   const questions = activeQuiz();
   const index = Math.min(quizIndex, questions.length-1);
   const q = questions[index];
   const selected = selectedValue(q);
-  const percent = Math.round((index/questions.length)*100);
+  const percent = Math.round(((index+1)/questions.length)*100);
   const title = kind === 'skincare' ? t('skinTitle') : t('makeupTitle');
   const copy = kind === 'skincare' ? t('skinCopy') : t('makeupCopy');
   const optionMarkup = q.opts.map(([value,emoji,labelEn,labelId]) => {
     const chosen = q.multi ? selected.includes(value) : selected===value;
     const label = state.language==='id'?labelId:labelEn;
-    return `<button class="option ${chosen?'selected':''}" data-quiz-answer="${value}"><span class="emoji">${emoji}</span><span>${label}</span></button>`;
+    return `<button class="option quiz-option ${chosen?'selected':''}" data-quiz-answer="${value}" aria-pressed="${chosen}"><span class="emoji">${emoji}</span><span>${label}</span>${chosen?'<span class="option-check">✓</span>':''}</button>`;
   }).join('');
   const questionTitle = t(q.title), questionDesc = t(q.desc);
-  return `<section class="page"><div class="page-head"><div><div class="eyebrow">${pipeline?'JOURNEY PIPELINE':t(kind==='skincare'?'navSkin':'navMakeup')}</div><h1>${title}</h1><p>${copy}</p></div><span class="pill">${t('questionOf',{n:index+1,total:questions.length})}</span></div>
-   <div class="step-shell"><div class="panel step-main" style="min-height:440px"><div class="step-counter"><span>${t(kind==='skincare'?'navSkin':'navMakeup')} · ${index+1}/${questions.length}</span><span>${percent}%</span></div><div class="progress-line"><i style="width:${(index+1)/questions.length*100}%"></i></div><div class="eyebrow" style="margin-top:24px">${kind==='skincare'?'01 · SKIN PREFERENCES':'02 · MAKEUP PREFERENCES'}</div><h1>${questionTitle}</h1><p>${questionDesc}</p><div class="option-grid">${optionMarkup}</div><div class="actions"><button class="btn tertiary" id="quizBack" ${index===0?'disabled':''}>← ${t('back')}</button><button class="btn primary" id="quizNext" ${(!selected || (Array.isArray(selected)&&!selected.length))?'disabled':''}>${index===questions.length-1?(kind==='skincare'?t('finishSkincare'):t('finishMakeup')):t('next')+' →'}</button></div></div>
-    <aside class="panel step-side"><div class="eyebrow">${t('journeyProgress')}</div><h2 class="section-title">${kind==='skincare'?'🫧':'💄'} ${kind==='skincare'?t('stepSkin'):t('stepMakeup')}</h2><p class="section-copy">${state.language==='id'?'Satu pertanyaan dalam satu waktu. Kamu bisa kembali dan mengubah jawaban.':'One question at a time. You can always go back and change an answer.'}</p><div class="step-dots">${questions.map((_,i)=>`<i class="${i<index?'done':i===index?'current':''}"></i>`).join('')}</div><div class="note">${t('matchNote')}</div></aside></div></section>`;
+  const modeButtons = kind === 'skincare'
+    ? `<button class="chip ${humanPreviewMode==='base'?'selected':''}" data-preview-mode="base">${state.language==='id'?'Kondisi awal':'Baseline'}</button><button class="chip ${humanPreviewMode==='skin'?'selected':''}" data-preview-mode="skin">${state.language==='id'?'Simulasi rutinitas':'Routine preview'}</button>`
+    : `<button class="chip ${humanPreviewMode==='base'?'selected':''}" data-preview-mode="base">${state.language==='id'?'Tanpa makeup':'Bare face'}</button><button class="chip ${humanPreviewMode==='makeup'?'selected':''}" data-preview-mode="makeup">${state.language==='id'?'Preview makeup':'Makeup preview'}</button>`;
+  return `<section class="page quiz-flow">
+    <div class="quiz-question panel"><div class="step-counter"><span>${pipeline?(state.language==='id'?'PERJALANAN TERPADU':'INTEGRATED JOURNEY'):t(kind==='skincare'?'navSkin':'navMakeup')} · ${index+1}/${questions.length}</span><span>${percent}%</span></div><div class="progress-line"><i style="width:${percent}%"></i></div><div class="eyebrow">${kind==='skincare'?'01 · SKIN PROFILE':'02 · MAKEUP IDENTITY'}</div><h1>${questionTitle}</h1><p>${questionDesc}</p>${q.multi?`<span class="pill">${t('chooseMany')}</span>`:''}</div>
+    <div class="quiz-middle">
+      <div class="quiz-face-card panel">
+        <div class="quiz-face-top"><div><div class="eyebrow">${state.language==='id'?'PREVIEW WAJAH 3D':'LIVE 3D FACE PREVIEW'}</div><strong>${esc(state.profile.name || (state.language==='id'?'Avatar kamu':'Your avatar'))}</strong></div><span class="pill">✦ ${state.language==='id'?'Bisa diputar':'Drag to rotate'}</span></div>
+        <div class="human-viewport quiz-viewport" id="humanViewport" aria-label="3D face preview"><div class="human-loading"><span class="loader-orb"></span>${state.language==='id'?'Memuat model 3D…':'Loading 3D model…'}</div></div>
+        <div class="quiz-preview-controls">${modeButtons}</div>
+        ${kind==='makeup'?makeupLabMarkup(true):''}
+        <p class="tiny muted preview-disclaimer">${kind==='skincare'?(state.language==='id'?'Simulasi visual bersifat ilustratif. Warna kulit alami tidak diubah dan hasil skincare nyata tidak dapat diprediksi.':'Illustrative visual only. Natural skin tone is preserved; real skincare outcomes cannot be predicted.'):(state.language==='id'?'Preview makeup bersifat ilustratif, bukan uji shade atau hasil produk yang dijamin.':'Illustrative makeup preview, not shade matching or a guaranteed product result.')}</p>
+      </div>
+      <aside class="quiz-insight panel"><div class="eyebrow">${state.language==='id'?'PETUNJUK PERJALANAN':'YOUR JOURNEY'}</div><h2>${kind==='skincare'?'🫧':'💄'} ${kind==='skincare'?t('stepSkin'):t('stepMakeup')}</h2><p>${state.language==='id'?'Pilih jawaban yang sesuai. Beberapa pertanyaan menerima lebih dari satu pilihan. Avatar tetap terlihat agar kamu bisa membandingkan tampilannya.':'Choose what fits. Some questions allow multiple answers. Your face stays visible so you can compare the preview.'}</p><div class="step-dots">${questions.map((_,i)=>`<i class="${i<index?'done':i===index?'current':''}"></i>`).join('')}</div><div class="note">${t('matchNote')}</div></aside>
+    </div>
+    <div class="quiz-answers panel"><div class="quiz-answers-head"><div><div class="eyebrow">${q.multi?(state.language==='id'?'PILIH SEMUA YANG SESUAI':'SELECT ALL THAT APPLY'):(state.language==='id'?'PILIH JAWABAN':'CHOOSE YOUR ANSWER')}</div><h2>${state.language==='id'?'Pilihanmu':'Your choices'}</h2></div><span class="pill">${q.multi?(Array.isArray(selected)?selected.length:0):selected?t('selected'):'—'}</span></div><div class="option-grid quiz-option-grid">${optionMarkup}</div><div class="actions quiz-actions"><button class="btn tertiary" id="quizBack" ${index===0?'disabled':''}>← ${t('back')}</button><span class="tiny muted">${q.multi?(state.language==='id'?'Kamu bisa memilih beberapa opsi.':'You can select more than one.'):(state.language==='id'?'Pilih satu jawaban.':'Choose one answer.')}</span><button class="btn primary" id="quizNext" ${(!selected || (Array.isArray(selected)&&!selected.length))?'disabled':''}>${index===questions.length-1?(kind==='skincare'?t('finishSkincare'):t('finishMakeup')):t('next')+' →'}</button></div></div>
+  </section>`;
 }
+
 function finishQuiz(kind) {
   const alreadyDone = state[kind].done;
   state[kind].done = true;
@@ -276,121 +318,272 @@ function finishQuiz(kind) {
   if (kind==='makeup' && !state.completed) {
     state.pipelineStep=7; state.page='finish'; persist(); render(); return;
   }
+  if(!state.completed){state.pipelineStep=7;state.page='finish';quizIndex=0;quizReturnToPipeline=false;persist();render();toast(t('quizDone'));return;}
   state.page='home'; quizIndex=0; quizReturnToPipeline=false; persist(); render(); toast(t('quizDone'));
 }
 
-// --- Avatar: custom, small procedural chibi model rendered inline with Three.js -----------------------
-const SKIN_SWATCHES = ['#f2cbb8','#dca78b','#c98d70','#b9785e','#8c553f','#603a31','#432b29'];
-const HAIR_SWATCHES = ['#231d24','#49302b','#75472f','#b36c42','#d4b18a','#d6c9c9','#573d77','#b65f86'];
-const EYE_SWATCHES = ['#342320','#69513b','#527a68','#53738d','#78618d'];
-const OUTFIT_SWATCHES = ['#87546c','#b66f82','#d9b3ba','#8c9f91','#677b9e','#d4a96f','#3c394c','#f0e5df'];
-const HAIR_STYLES = [['bob','hairBob'],['long','hairLong'],['pony','hairPony'],['curly','hairCurly'],['bun','hairBun'],['hijab','hairHijab']];
-function avatarPage() {
- const a=state.avatar;
- return `<section class="page">${header(t('avatarMenuTitle'),t('avatarMenuCopy'),'PERSONALISASI AVATAR')}
- <div class="avatar-layout"><div class="avatar-stage"><span class="avatar-stage-label">✿ YOUR DIGITAL MUSE</span><canvas id="avatarCanvas" aria-label="Interactive stylised 3D avatar"></canvas><span class="avatar-stage-hint">${t('avatarHint')}</span></div>
- <div class="avatar-tools"><div class="panel tool-panel"><h3>${t('shapeFace')}</h3>
-  ${rangeControl('face',t('face'),.75,1.25,.01)}${rangeControl('head',t('head'),.8,1.2,.01)}${rangeControl('body',t('body'),.75,1.25,.01)}${rangeControl('eyesize',t('eyesize'),.75,1.4,.01)}
- </div><div class="panel tool-panel"><h3>${t('styling')}</h3><div class="field"><label>${state.language==='id'?'Gaya rambut':'Hairstyle'}</label><div class="select-chips">${HAIR_STYLES.map(([v,k])=>`<button class="chip ${a.hairStyle===v?'selected':''}" data-hair-style="${v}">${t(k)}</button>`).join('')}</div></div>
-  ${swatchPicker('skin',t('skinTone'),SKIN_SWATCHES)}${swatchPicker('hair',t('hairColor'),HAIR_SWATCHES)}${swatchPicker('eyes',t('eyeColor'),EYE_SWATCHES)}${swatchPicker('outfit',t('outfit'),OUTFIT_SWATCHES)}${swatchPicker('lip',t('lips'),['#a23d55','#ba6477','#d18b8e','#874055','#6e3044'])}${swatchPicker('blush',t('blush'),['#d47d82','#e7a49c','#c86b80','#b96767'])}
-  <div class="actions" style="margin-top:12px"><button class="btn secondary" id="toggleGlasses">${a.glasses?'✓ ':''}${state.language==='id'?'Kacamata':'Glasses'}</button><button class="btn secondary" id="toggleEarrings">${a.earrings?'✓ ':''}${state.language==='id'?'Anting':'Earrings'}</button><button class="btn tertiary" id="randomAvatar">✧ ${state.language==='id'?'Acak gaya':'Surprise me'}</button></div>
- </div><div class="panel tool-panel"><div class="avatar-actions"><button class="btn primary" id="saveAvatar">${state.language==='id'?'Simpan avatar':'Save avatar'}</button><button class="btn tertiary" id="resetAvatar">${state.language==='id'?'Reset':'Reset'}</button></div><p class="small muted" style="margin:12px 0 0">${t('stylingHint')} ${t('noFace')}</p></div></div></div></section>`;
+// --- HumanForge face studio: CC0 authored human mesh + real morph targets ----------------------------
+const HUMAN_SECTIONS = ['face','eyes','brows','nose','mouth','skin','hair','headwear','outfit'];
+const HUMAN_CONTROL_LABELS_ID = {
+ headWidth:'Lebar kepala',headHeight:'Tinggi kepala',headDepth:'Kedalaman kepala',faceFat:'Kepenuhan wajah',headOval:'Wajah oval',headRound:'Wajah bulat',headSquare:'Wajah persegi',headHeart:'Wajah hati',
+ foreheadHeight:'Tinggi dahi',foreheadSlope:'Kemiringan dahi',jaw:'Lebar rahang',chinWidth:'Lebar dagu',chinHeight:'Tinggi dagu',chinProminence:'Proyeksi dagu',chinCleft:'Lekuk dagu',cheekBones:'Tulang pipi',cheekVolume:'Volume pipi',
+ eyeSize:'Ukuran mata',eyeOpening:'Bukaan mata',eyeSpacing:'Jarak mata',eyeHeight:'Posisi mata',eyeTilt:'Kemiringan mata',eyeFold:'Lipatan kelopak',eyeBags:'Kantung mata',browHeight:'Tinggi alis',browAngle:'Sudut alis',browDepth:'Kedalaman alis',
+ noseWidth:'Lebar hidung',noseLength:'Panjang hidung',noseDepth:'Proyeksi hidung',noseBridge:'Lebar batang hidung',noseHump:'Kontur batang hidung',noseTip:'Arah ujung hidung',noseTipWidth:'Lebar ujung hidung',nostrils:'Lebar lubang hidung',noseFlare:'Bentuk cuping hidung',
+ mouthWidth:'Lebar mulut',mouthHeight:'Posisi mulut',upperLip:'Volume bibir atas',lowerLip:'Volume bibir bawah',cupidsBow:'Bentuk cupid’s bow',mouthCorners:'Sudut bibir',mouthDepth:'Kedalaman mulut',dimples:'Lesung pipi',
+ style:'Gaya',color:'Warna',tone:'Warna kulit',lashes:'Bulu mata',
+};
+const HUMAN_SECTION_LABELS = {
+  id:{face:'Bentuk wajah',eyes:'Mata',brows:'Alis',nose:'Hidung',mouth:'Bibir & mulut',skin:'Kulit',hair:'Rambut',headwear:'Hijab & penutup kepala',outfit:'Busana'},
+  en:{face:'Face shape',eyes:'Eyes',brows:'Brows',nose:'Nose',mouth:'Lips & mouth',skin:'Skin',hair:'Hair',headwear:'Hijab & headwear',outfit:'Outfit'}
+};
+function currentHumanConfig(){
+  if(!state.avatar.humanConfig)state.avatar.humanConfig=clone(DEFAULT_HUMAN_CONFIG);
+  return state.avatar.humanConfig;
 }
-function rangeControl(key,label,min,max,step) {
- const val=state.avatar[key];
- return `<div class="control-row"><label for="av-${key}">${label}</label><input id="av-${key}" type="range" min="${min}" max="${max}" step="${step}" value="${val}" data-avatar-range="${key}"><output>${Number(val).toFixed(2)}</output></div>`;
+function avatarPage(){
+ const cfg=currentHumanConfig();
+ return `<section class="page">${header(t('avatarMenuTitle'),state.language==='id'?'Model manusia 3D dengan bentuk wajah yang dapat dibentuk, warna kulit, rambut, hijab, dan detail riasan.':'A real 3D human mesh with moldable facial features, skin tones, hairstyles, hijab and makeup detail.','REAL 3D FACE STUDIO')}
+  <div class="human-studio-grid">
+   <div class="human-stage-card panel">
+    <div class="human-stage-head"><div><div class="eyebrow">${state.language==='id'?'MODEL WAJAH 3D':'3D FACE MODEL'}</div><h2>${esc(state.profile.name||'Beauty Muse')}</h2><p class="small muted">${state.language==='id'?'Seret model untuk memutar. Fokus pada wajah dan leher.':'Drag to rotate. Portrait bust framing, focused on face and neck.'}</p></div><span class="pill">CC0 ASSET</span></div>
+    <div class="human-viewport studio-viewport" id="humanViewport" aria-label="Interactive realistic 3D human face"><div class="human-loading"><span class="loader-orb"></span>${state.language==='id'?'Memuat model manusia 3D…':'Loading real human 3D model…'}</div></div>
+    <div class="human-preview-controls"><button class="chip ${humanPreviewMode==='base'?'selected':''}" data-preview-mode="base">${state.language==='id'?'Kondisi awal':'Baseline'}</button><button class="chip ${humanPreviewMode==='skin'?'selected':''}" data-preview-mode="skin">${state.language==='id'?'Preview skincare':'Skincare preview'}</button><button class="chip ${humanPreviewMode==='makeup'?'selected':''}" data-preview-mode="makeup">${state.language==='id'?'Preview makeup':'Makeup preview'}</button></div>
+    <div class="human-stage-foot"><span class="tiny muted">${state.language==='id'?'Warna kulit alami dipertahankan — tidak ada efek pemutihan.':'Natural skin tone is preserved — no skin-lightening effect.'}</span><button class="btn primary" id="saveAvatar">${state.language==='id'?'Simpan avatar':'Save avatar'} ✓</button></div>
+    ${makeupLabMarkup(false)}
+   </div>
+   <div class="human-editor-card panel"><div class="eyebrow">${state.language==='id'?'BENTUK & GAYA':'SHAPE & STYLE'}</div><h2>${state.language==='id'?'Bentuk wajahmu':'Make this face yours'}</h2><p class="small muted">${state.language==='id'?'Kontrol di bawah mengubah mesh dan aset 3D sungguhan, bukan ilustrasi datar.':'These controls reshape the actual 3D mesh and swap real asset meshes, not a flat illustration.'}</p><div id="humanControlsMount">${humanEditor?humanControlsMarkup():`<div class="human-editor-loading">${state.language==='id'?'Menyiapkan kontrol wajah…':'Preparing face controls…'}</div>`}</div>
+    <div class="actions" style="margin-top:16px"><button class="btn secondary" id="randomAvatar">✧ ${state.language==='id'?'Beri kejutan':'Surprise me'}</button><button class="btn tertiary" id="resetAvatar">${state.language==='id'?'Reset wajah':'Reset face'}</button></div><div class="human-editor-note note">${state.language==='id'?'Aset model manusia bersumber dari HumanForge / MakeHuman Community. Tidak ada foto wajah, kamera, atau pemindaian wajah yang digunakan.':'Human mesh assets are from HumanForge / MakeHuman Community. No face photo, camera or face scanning is used.'}</div>
+   </div>
+  </div>
+ </section>`;
 }
-function swatchPicker(key,label,colors) {
- const active=state.avatar[key==='skin'?'skin':key==='hair'?'hair':key==='eyes'?'eyes':key];
- return `<div class="field"><label>${label}</label><div class="swatches">${colors.map(c=>`<button class="swatch ${active===c?'selected':''}" style="background:${c}" data-avatar-color="${key}" data-color="${c}" aria-label="${c}" title="${c}"></button>`).join('')}</div></div>`;
+function humanControlsMarkup(){
+ if(!humanEditor)return '';
+ const config=currentHumanConfig();
+ const sections=humanEditor.sections.filter(s=>HUMAN_SECTIONS.includes(s.id));
+ if(!sections.some(s=>s.id===humanSection))humanSection=sections[0]?.id||'face';
+ const labels=HUMAN_SECTION_LABELS[state.language]||HUMAN_SECTION_LABELS.id;
+ const current=sections.find(s=>s.id===humanSection)||sections[0];
+ const tabs=`<div class="human-section-tabs">${sections.map(s=>`<button class="human-tab ${s.id===current.id?'active':''}" data-human-tab="${s.id}">${labels[s.id]||s.label}</button>`).join('')}</div>`;
+ const controls=(current?.controls||[]).map(c=>{
+  const value=c.value(config);
+  const controlLabel=state.language==='id'?(HUMAN_CONTROL_LABELS_ID[c.id]||c.label):c.label;
+  if(c.kind==='slider')return `<div class="human-control-row"><label for="human-${esc(c.id)}">${esc(controlLabel)}</label><input id="human-${esc(c.id)}" type="range" min="${c.min}" max="${c.max}" step="${c.step}" value="${Number(value)||0}" data-human-range="${esc(c.id)}" data-human-section="${current.id}"><output>${Number(value||0).toFixed(2)}</output></div>`;
+  if(c.kind==='choice'){
+   const options=(c.options||[]).map(o=>{
+    const chosen=(o.id??'')===(value??'');
+    const inner=o.preview?`<img src="${esc(o.preview)}" loading="lazy" alt="">`:o.swatch?`<i style="background:${esc(o.swatch)}"></i>`:`<span>${esc(o.label)}</span>`;
+    return `<button class="human-choice ${chosen?'selected':''}" data-human-choice="${esc(c.id)}" data-human-section="${current.id}" data-human-value="${esc(o.id??'__none__')}" title="${esc(o.label)}">${inner}${o.preview||o.swatch?`<small>${esc(o.label)}</small>`:''}</button>`;
+   }).join('');
+   return `<div class="human-choice-control"><label>${esc(controlLabel)}</label><div class="human-choice-grid">${options}</div></div>`;
+  }
+  if(c.kind==='color')return `<div class="human-choice-control"><label>${esc(controlLabel)}</label><div class="human-color-row"><input type="color" value="${esc(value||'#8a5a50')}" data-human-color="${esc(c.id)}" data-human-section="${current.id}"><div class="human-color-swatches">${(c.colors||[]).map(col=>`<button class="human-color-swatch ${value===col?'selected':''}" style="background:${esc(col)}" data-human-color-pick="${esc(c.id)}" data-human-section="${current.id}" data-human-value="${esc(col)}" aria-label="${esc(col)}"></button>`).join('')}</div></div></div>`;
+  return '';
+ }).join('');
+ return tabs+`<div class="human-controls-list">${controls||`<p class="small muted">${state.language==='id'?'Tidak ada kontrol di bagian ini.':'No controls in this section.'}</p>`}</div>`;
 }
-function makeMaterial(color, roughness=.76, metalness=0) { return new THREE.MeshStandardMaterial({color,roughness,metalness}); }
-function createCuteAvatar(canvas) {
- if (!THREE || !canvas) { if(canvas) canvas.insertAdjacentHTML('afterend',`<div class="avatar-stage-fallback">A 3D preview needs an internet connection to load Three.js.<br>You can still edit and save your avatar settings.</div>`); return null; }
- const renderer=new THREE.WebGLRenderer({canvas,alpha:true,antialias:true,powerPreference:'low-power'});
- renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,1.5)); renderer.outputColorSpace=THREE.SRGBColorSpace;
- const scene=new THREE.Scene(); const camera=new THREE.PerspectiveCamera(31,1,.1,40); camera.position.set(0,1.2,5.25); camera.lookAt(0,1.05,0);
- scene.add(new THREE.HemisphereLight(0xfff6f0,0x65546d,2.1));
- const key=new THREE.DirectionalLight(0xffffff,2.1);key.position.set(2.5,4,4);scene.add(key);
- const fill=new THREE.DirectionalLight(0xf4c5d5,.85);fill.position.set(-3,2,-2);scene.add(fill);
- const group=new THREE.Group();scene.add(group);
- const materials={};
- const sphereGeo=new THREE.SphereGeometry(1,22,16);
- const addSphere=(parent,mat,pos,scale,geo=sphereGeo)=>{const m=new THREE.Mesh(geo,mat);m.position.set(...pos);m.scale.set(...scale);parent.add(m);return m;};
- const rebuild=()=>{
-   while(group.children.length){const c=group.children[0];group.remove(c);if(c.geometry && c.geometry!==sphereGeo)c.geometry.dispose();if(c.material && !Array.isArray(c.material))c.material.dispose();}
-   const a=state.avatar;
-   const skin=makeMaterial(a.skin,.82), hair=makeMaterial(a.hair,.9), eyeWhite=makeMaterial('#fff8f2',.35), iris=makeMaterial(a.eyes,.32), black=makeMaterial('#241b21',.25), outfit=makeMaterial(a.outfit,.82), lip=makeMaterial(a.lip,.55), blush=makeMaterial(a.blush,.9), gold=makeMaterial('#d8b16f',.28,.5), shoe=makeMaterial('#4a3546',.72);
-   // Legs and shoes: softened rounded shapes keep the character cute and low-poly-light.
-   addSphere(group,skin,[-.145,.40,0],[.105,.34,.12]); addSphere(group,skin,[.145,.40,0],[.105,.34,.12]);
-   addSphere(group,shoe,[-.15,.10,.08],[.14,.09,.21]); addSphere(group,shoe,[.15,.10,.08],[.14,.09,.21]);
-   // Torso and neck.
-   addSphere(group,outfit,[0,.91,0],[.34*a.body,.43,.24]); addSphere(group,skin,[0,1.25,0],[.105,.17,.11]);
-   const leftArm=addSphere(group,skin,[-.39,.99,0],[.105,.31,.11]);leftArm.rotation.z=-.22;
-   const rightArm=addSphere(group,skin,[.39,.99,0],[.105,.31,.11]);rightArm.rotation.z=.22;
-   addSphere(group,skin,[-.42,.72,.01],[.095,.1,.1]);addSphere(group,skin,[.42,.72,.01],[.095,.1,.1]);
-   // Oversized adjustable head.
-   const head=addSphere(group,skin,[0,1.72,0],[.43*a.face,.48*a.head,.37]);
-   // Ear details.
-   addSphere(group,skin,[-.425,1.68,0],[.09,.12,.075]);addSphere(group,skin,[.425,1.68,0],[.09,.12,.075]);
-   // Hair cap and configurable shape.
-   const cap=addSphere(group,hair,[0,1.99,-.025],[.455*a.head,.33,.40]);
-   const style=a.hairStyle;
-   if(style==='bob'||style==='long'||style==='curly'||style==='pony'||style==='bun'){
-     addSphere(group,hair,[-.37,1.69,-.02],[.13,style==='long'?.54:.32,.19]);
-     addSphere(group,hair,[.37,1.69,-.02],[.13,style==='long'?.54:.32,.19]);
-   }
-   if(style==='long'){addSphere(group,hair,[-.27,1.26,-.08],[.13,.45,.16]);addSphere(group,hair,[.27,1.26,-.08],[.13,.45,.16]);}
-   if(style==='pony'){addSphere(group,hair,[.42,1.74,-.24],[.17,.33,.15]);addSphere(group,hair,[.48,1.43,-.22],[.12,.31,.12]);}
-   if(style==='curly'){for(let i=0;i<9;i++){const ang=i/9*Math.PI*2;addSphere(group,hair, [Math.cos(ang)*.39,1.91+Math.sin(ang)*.17,-.005],[.13,.14,.13]);}}
-   if(style==='bun'){addSphere(group,hair,[0,2.27,-.12],[.18,.18,.18]);}
-   if(style==='hijab'){
-     const scarf=makeMaterial(a.hair,.94);addSphere(group,scarf,[0,1.81,-.015],[.49,.52,.42]);
-     addSphere(group,scarf,[0,1.35,-.04],[.48,.27,.29]);
-     addSphere(group,scarf,[-.30,1.48,-.02],[.20,.30,.22]);addSphere(group,scarf,[.30,1.48,-.02],[.20,.30,.22]);
-     // face opening is kept clear with a softly framed oval.
-   } else {
-     addSphere(group,hair,[-.16,2.02,.26],[.19,.14,.12]); addSphere(group,hair,[.08,2.08,.27],[.22,.13,.12]);
-   }
-   // Eyes, pupils, brows, little nose and smile.
-   const eyeY=1.72, eyeZ=.337, eyeX=.155*a.face;
-   const eyeL=addSphere(group,eyeWhite,[-eyeX,eyeY,eyeZ],[.086*a.eyesize,.103*a.eyesize,.042]);
-   const eyeR=addSphere(group,eyeWhite,[eyeX,eyeY,eyeZ],[.086*a.eyesize,.103*a.eyesize,.042]);
-   addSphere(group,iris,[-eyeX,eyeY-.005,eyeZ+.035],[.045*a.eyesize,.061*a.eyesize,.022]);
-   addSphere(group,iris,[eyeX,eyeY-.005,eyeZ+.035],[.045*a.eyesize,.061*a.eyesize,.022]);
-   addSphere(group,black,[-eyeX,eyeY-.005,eyeZ+.052],[.019,.032,.012]);addSphere(group,black,[eyeX,eyeY-.005,eyeZ+.052],[.019,.032,.012]);
-   const brow=makeMaterial(a.hair,.85);const b1=addSphere(group,brow,[-eyeX,1.86,.32],[.08,.018,.025]);b1.rotation.z=.12;const b2=addSphere(group,brow,[eyeX,1.86,.32],[.08,.018,.025]);b2.rotation.z=-.12;
-   addSphere(group,skin,[0,1.63,.368],[.045,.055,.04]);
-   addSphere(group,lip,[0,1.51,.351],[.075,.025,.025]);
-   addSphere(group,blush,[-.27,1.56,.29],[.09,.042,.018]);addSphere(group,blush,[.27,1.56,.29],[.09,.042,.018]);
-   if(a.makeup>.2){addSphere(group,lip,[-eyeX,1.83,.352],[.09,.028,.018]);addSphere(group,lip,[eyeX,1.83,.352],[.09,.028,.018]);}
-   if(a.glasses){const frame=makeMaterial('#5b4655',.4,.15);for(const x of [-eyeX,eyeX]){const ring=new THREE.Mesh(new THREE.TorusGeometry(.105,.012,6,20),frame);ring.position.set(x,eyeY,eyeZ+.06);group.add(ring);}const bridge=new THREE.Mesh(new THREE.CylinderGeometry(.012,.012,.13,8),frame);bridge.rotation.z=Math.PI/2;bridge.position.set(0,eyeY,eyeZ+.06);group.add(bridge);}
-   if(a.earrings){for(const x of [-.46,.46]){const e=new THREE.Mesh(new THREE.TorusGeometry(.045,.01,6,14),gold);e.position.set(x,1.51,.03);group.add(e);}}
-   // Floating floor and soft pedestal.
-   const base=new THREE.Mesh(new THREE.CylinderGeometry(.58,.65,.12,40),makeMaterial('#fff9f6',.48));base.position.y=.02;group.add(base);
-   group.position.y=.02;
-   avatarRuntime.blinkTargets=[eyeL,eyeR];avatarRuntime.armTargets=[leftArm,rightArm];
- };
- avatarRuntime={renderer,scene,camera,group,canvas,rebuild,blinkTargets:[],armTargets:[],drag:false,lastX:0,lastY:0,zoom:5.25,disposed:false};
- rebuild();
- const resize=()=>{if(avatarRuntime?.disposed)return;const w=Math.max(1,canvas.clientWidth),h=Math.max(1,canvas.clientHeight);renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix();};
- const ro=new ResizeObserver(resize);ro.observe(canvas);avatarRuntime.ro=ro;resize();
- canvas.addEventListener('pointerdown',e=>{avatarRuntime.drag=true;avatarRuntime.lastX=e.clientX;avatarRuntime.lastY=e.clientY;canvas.setPointerCapture?.(e.pointerId);});
- canvas.addEventListener('pointerup',()=>avatarRuntime.drag=false);canvas.addEventListener('pointercancel',()=>avatarRuntime.drag=false);
- canvas.addEventListener('pointermove',e=>{if(!avatarRuntime.drag)return;const dx=e.clientX-avatarRuntime.lastX;avatarRuntime.lastX=e.clientX;avatarRuntime.group.rotation.y+=dx*.009;});
- canvas.addEventListener('wheel',e=>{e.preventDefault();avatarRuntime.zoom=Math.max(4,Math.min(7,avatarRuntime.zoom+e.deltaY*.004));camera.position.z=avatarRuntime.zoom;},{passive:false});
- const start=performance.now();
- const animate=()=>{if(!avatarRuntime||avatarRuntime.disposed)return;const time=(performance.now()-start)/1000;group.position.y=.02+Math.sin(time*1.4)*.025;group.rotation.y+=avatarRuntime.drag?0:0;const blink=(Math.sin(time*2.15)>0.985)?0.12:1;for(const eye of avatarRuntime.blinkTargets)eye.scale.y=.103*state.avatar.eyesize*blink;avatarRuntime.armTargets[1].rotation.z=.22+Math.sin(time*1.6)*.035;renderer.render(scene,camera);avatarRuntime.frame=requestAnimationFrame(animate);};
- animate();return avatarRuntime;
+function mountHumanControls(){const el=document.getElementById('humanControlsMount');if(el)el.innerHTML=humanControlsMarkup();}
+function findHumanControl(section,id){return humanEditor?.sections.find(s=>s.id===section)?.controls.find(c=>c.id===id)||null;}
+function updateHumanConfig(next, persistNow=true){
+ const current=currentHumanConfig();
+ state.avatar.humanConfig={...current,...next,detail:{...(current.detail||{}),...(next.detail||{})},clothes:next.clothes?[...next.clothes]:(current.clothes||[])};
+ if(persistNow)persist();
+ clearTimeout(humanConfigTimer);
+ humanConfigTimer=setTimeout(async()=>{
+   if(!humanAvatar||!humanPkg)return;
+   try{await humanAvatar.setConfig(state.avatar.humanConfig);humanAppliedConfig=JSON.stringify(state.avatar.humanConfig);applyHumanVisualMode(humanPreviewMode);drawHumanStage();}
+   catch(err){console.warn('Could not update 3D face config',err);}
+ },70);
 }
-function destroyAvatarRuntime(){if(!avatarRuntime)return;avatarRuntime.disposed=true;cancelAnimationFrame(avatarRuntime.frame);avatarRuntime.ro?.disconnect();avatarRuntime.renderer.dispose();avatarRuntime=null;}
-function initAvatar(){destroyAvatarRuntime();const canvas=document.getElementById('avatarCanvas');if(canvas)createCuteAvatar(canvas);}
-function rebuildAvatarSoon(){clearTimeout(avatarBuildTimer);avatarBuildTimer=setTimeout(()=>{if(avatarRuntime&&!avatarRuntime.disposed)avatarRuntime.rebuild();},110);}
-function randomizeAvatar(){const pick=a=>a[Math.floor(Math.random()*a.length)];state.avatar.skin=pick(SKIN_SWATCHES);state.avatar.hair=pick(HAIR_SWATCHES);state.avatar.eyes=pick(EYE_SWATCHES);state.avatar.outfit=pick(OUTFIT_SWATCHES);state.avatar.hairStyle=pick(HAIR_STYLES.map(x=>x[0]));state.avatar.face=.85+Math.random()*.3;state.avatar.head=.9+Math.random()*.2;state.avatar.body=.9+Math.random()*.2;persist();render();}
+function applyHumanControl(section,id,value){
+ const control=findHumanControl(section,id);if(!control)return;
+ const config=currentHumanConfig();
+ const updated=control.apply(config,value);
+ updateHumanConfig(updated);
+ mountHumanControls();
+}
+function createEvenSkinTexture(source){
+ if(!source?.image||!THREE)return null;
+ try{
+  const image=source.image;const w=image.naturalWidth||image.videoWidth||image.width;const h=image.naturalHeight||image.videoHeight||image.height;
+  if(!w||!h)return null;
+  const canvas=document.createElement('canvas');canvas.width=w;canvas.height=h;
+  const ctx=canvas.getContext('2d');ctx.drawImage(image,0,0,w,h);
+  const softened=document.createElement('canvas');softened.width=w;softened.height=h;
+  const sctx=softened.getContext('2d');sctx.filter=`blur(${Math.max(1.2,w/640)}px)`;sctx.drawImage(image,0,0,w,h);
+  // A low-strength blend evens tiny texture variation without changing the overall skin hue or brightness.
+  ctx.save();ctx.globalAlpha=.12;ctx.drawImage(softened,0,0,w,h);ctx.restore();
+  const texture=new THREE.CanvasTexture(canvas);texture.colorSpace=source.colorSpace;texture.flipY=source.flipY;texture.wrapS=source.wrapS;texture.wrapT=source.wrapT;texture.repeat.copy(source.repeat);texture.needsUpdate=true;
+  return texture;
+ }catch(error){console.warn('Even-tone preview texture could not be generated; using the base skin texture.',error);return null;}
+}
+function createHumanBumpTexture(){
+ if(humanBumpTexture||!THREE)return humanBumpTexture;
+ const size=128,data=new Uint8Array(size*size*4);
+ for(let y=0;y<size;y++)for(let x=0;x<size;x++){
+  const wave=(Math.sin(x*.91+y*.17)+Math.cos(y*.77-x*.21)+Math.sin((x+y)*.39))/3;
+  const v=Math.max(0,Math.min(255,128+wave*38));const i=(y*size+x)*4;
+  data[i]=data[i+1]=data[i+2]=v;data[i+3]=255;
+ }
+ humanBumpTexture=new THREE.DataTexture(data,size,size,THREE.RGBAFormat);humanBumpTexture.wrapS=humanBumpTexture.wrapT=THREE.RepeatWrapping;humanBumpTexture.repeat.set(4,4);humanBumpTexture.needsUpdate=true;
+ return humanBumpTexture;
+}
+async function ensureHumanModel(){
+ if(!THREE||!HUMANFORGE)throw new Error('3D runtime did not load. Please check the network connection.');
+ if(!humanPkg){
+  if(!humanPkgPromise)humanPkgPromise=HUMANFORGE.loadHumanPackage(HUMAN_ASSET_ROOT).then(pkg=>{humanPkg=pkg;return pkg;}).catch(err=>{humanPkgPromise=null;throw err;});
+  await humanPkgPromise;
+ }
+ if(!humanEditor)humanEditor=HUMANFORGE.createHumanEditor(humanPkg,{gender:'any',sections:HUMAN_SECTIONS,detailRange:.72,optional:{hair:true,headwear:true,eyebrows:true}});
+ if(!humanAvatar){
+  if(!humanAvatarPromise)humanAvatarPromise=(async()=>{
+   const model=new HUMANFORGE.HumanAvatar(humanPkg);model.textureSize='1k';model.anisotropy=2;model.normalMaps=false;
+   const normalized=humanEditor.normalize({...humanEditor.initial,...currentHumanConfig(),detail:{...(humanEditor.initial.detail||{}),...(currentHumanConfig().detail||{})}});
+   state.avatar.humanConfig=normalized;
+   await model.setConfig(normalized);humanAvatar=model;humanAppliedConfig=JSON.stringify(normalized);return model;
+  })().catch(err=>{humanAvatarPromise=null;throw err;});
+  await humanAvatarPromise;
+ }
+ return humanAvatar;
+}
+
+function destroyAvatarRuntime(){
+ humanViewerGeneration++;
+ if(!humanStage)return;
+ humanStage.disposed=true;if(humanStage.frame)cancelAnimationFrame(humanStage.frame);humanStage.resizeObserver?.disconnect();
+ if(humanAvatar)humanStage.scene.remove(humanAvatar.group);
+ humanStage.renderer.dispose();humanStage.canvas?.remove();humanStage=null;
+}
+function cameraHumanStage(){
+ const s=humanStage;if(!s||!humanAvatar)return;
+ const w=Math.max(1,s.host.clientWidth),h=Math.max(1,s.host.clientHeight);s.renderer.setSize(w,h,false);s.camera.aspect=w/h;s.camera.updateProjectionMatrix();
+ const metrics=humanAvatar.metrics();const targetY=metrics.headY-.09;const viewH=.60;
+ const dist=(viewH/2/Math.tan(s.camera.fov*Math.PI/360)/Math.min(1,s.camera.aspect*1.05))/s.zoom;
+ s.camera.position.set(Math.sin(s.yaw)*dist,targetY+dist*.015,Math.cos(s.yaw)*dist);s.camera.lookAt(0,targetY,0);
+}
+function drawHumanStage(){if(!humanStage||humanStage.disposed)return;cameraHumanStage();humanStage.renderer.render(humanStage.scene,humanStage.camera);}
+function clearHumanMakeup(){
+ if(!humanAvatar)return;
+ const decals=humanAvatar.group.children.filter(c=>c.userData?.beautyMakeupDecal);
+ for(const d of decals){humanAvatar.group.remove(d);d.geometry?.dispose();if(d.material){const mats=Array.isArray(d.material)?d.material:[d.material];mats.forEach(m=>{m.map?.dispose();m.dispose();});}}
+}
+function createMakeupStamp(kind, color){
+ const canvas=document.createElement('canvas');canvas.width=256;canvas.height=160;
+ const ctx=canvas.getContext('2d');ctx.clearRect(0,0,256,160);
+ const [r,g,b]=[1,3,5].map(i=>parseInt(color.slice(i,i+2),16));
+ const rgb=`${r},${g},${b}`;
+ if(kind==='lip'){
+  ctx.save();ctx.translate(128,80);ctx.scale(1.65,.58);
+  const grad=ctx.createRadialGradient(0,0,9,0,0,72);grad.addColorStop(0,`rgba(${rgb},.90)`);grad.addColorStop(.58,`rgba(${rgb},.72)`);grad.addColorStop(1,`rgba(${rgb},0)`);
+  ctx.fillStyle=grad;ctx.beginPath();ctx.ellipse(0,0,72,48,0,0,Math.PI*2);ctx.fill();ctx.restore();
+ }else{
+  ctx.save();ctx.translate(128,80);ctx.scale(kind==='eye'?1.45:.95,kind==='eye'?.58:1);
+  const grad=ctx.createRadialGradient(0,0,7,0,0,70);grad.addColorStop(0,`rgba(${rgb},${kind==='eye'?.62:.42})`);grad.addColorStop(.48,`rgba(${rgb},${kind==='eye'?.33:.22})`);grad.addColorStop(1,`rgba(${rgb},0)`);
+  ctx.fillStyle=grad;ctx.beginPath();ctx.arc(0,0,70,0,Math.PI*2);ctx.fill();ctx.restore();
+ }
+ const tex=new THREE.CanvasTexture(canvas);tex.colorSpace=THREE.SRGBColorSpace;tex.needsUpdate=true;return tex;
+}
+async function applyHumanVisualMode(mode){
+ humanPreviewMode=mode||'base';if(!humanAvatar||!THREE)return;
+ const body=humanAvatar.group.getObjectByName('body');const material=body?.material;
+ if(material){
+  material.color?.set('#ffffff');
+  if(material.map&&material.map!==humanEvenSkinTexture&&material.map!==humanSkinSourceTexture){humanSkinSourceTexture=material.map;humanEvenSkinTexture?.dispose();humanEvenSkinTexture=null;}
+  if(!humanSkinSourceTexture)humanSkinSourceTexture=material.map;
+  if(mode==='skin'){
+   if(!humanEvenSkinTexture&&humanSkinSourceTexture)humanEvenSkinTexture=createEvenSkinTexture(humanSkinSourceTexture);
+   if(humanEvenSkinTexture)material.map=humanEvenSkinTexture;
+   material.roughness=.46;material.bumpMap=createHumanBumpTexture();material.bumpScale=.00045;
+  }else{
+   if(humanSkinSourceTexture)material.map=humanSkinSourceTexture;
+   material.roughness=.72;material.bumpMap=createHumanBumpTexture();material.bumpScale=.0021;
+  }
+  material.needsUpdate=true;
+ }
+ clearHumanMakeup();
+ if(mode!=='makeup'||!body||!humanStage)return;
+ try{
+  if(!humanMakeupDecalModule)humanMakeupDecalModule=await import('three/addons/geometries/DecalGeometry.js');
+  const DecalGeometry=humanMakeupDecalModule.DecalGeometry;
+  const metric=humanAvatar.metrics(),headY=metric.headY;
+  const answers=state.makeup.answers||{};const focus=Array.isArray(answers.focus)?answers.focus:[answers.focus||'all'];
+  const look=state.makeup.look||DEFAULT_STATE.makeup.look;const intensity=Math.max(0,Math.min(1,(Number(look.intensity)||0)/100));
+  if(intensity<=0){drawHumanStage();return;}
+  const contrast=(Array.isArray(answers.colour)?answers.colour:[answers.colour||'harmony']).includes('contrast');
+  const lip=look.lip||(contrast?'#9b3d62':'#b66e83'),shadow=look.shadow||(contrast?'#765078':'#9a7187'),blush=look.blush||(contrast?'#bd5875':'#cf8794');
+  body.updateWorldMatrix(true,false);humanAvatar.group.updateMatrixWorld(true);
+  const raycaster=new THREE.Raycaster();
+  const addFaceDecal=(kind,color,opacity,x,y,sizeX,sizeY)=>{
+   // Project a candidate feature location through the current camera, then raycast onto the
+   // actual morphed face. This keeps decals attached when facial sliders change the mesh.
+   const worldGuess=new THREE.Vector3(x,y,0).applyMatrix4(humanAvatar.group.matrixWorld);
+   const ndc=worldGuess.project(humanStage.camera);
+   raycaster.setFromCamera(new THREE.Vector2(ndc.x,ndc.y),humanStage.camera);
+   const hit=raycaster.intersectObject(body,false)[0];if(!hit?.face)return;
+   const normal=hit.face.normal.clone().transformDirection(body.matrixWorld);
+   const orientation=new THREE.Euler().setFromQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0,0,1),normal));
+   const position=hit.point.clone().addScaledVector(normal,.0015);
+   const texture=createMakeupStamp(kind,color);
+   const geometry=new DecalGeometry(body,position,orientation,new THREE.Vector3(sizeX,sizeY,.025));
+   const mat=new THREE.MeshBasicMaterial({map:texture,transparent:true,opacity:opacity*intensity,depthWrite:false,polygonOffset:true,polygonOffsetFactor:-4,toneMapped:false});
+   const mesh=new THREE.Mesh(geometry,mat);mesh.userData.beautyMakeupDecal=true;humanAvatar.group.add(mesh);
+  };
+  if(look.eyes&&(focus.includes('all')||focus.includes('eyes'))){
+   addFaceDecal('eye',shadow,.88,-.038,headY-.105,.074,.032);
+   addFaceDecal('eye',shadow,.88,.038,headY-.105,.074,.032);
+  }
+  if(look.cheeks&&(focus.includes('all')||focus.includes('cheeks'))){
+   addFaceDecal('cheek',blush,.68,-.056,headY-.195,.075,.055);
+   addFaceDecal('cheek',blush,.68,.056,headY-.195,.075,.055);
+  }
+  if(look.lips&&(focus.includes('all')||focus.includes('lips')))addFaceDecal('lip',lip,.92,0,headY-.272,.083,.034);
+ }catch(err){console.warn('Makeup decals unavailable; keeping the 3D face preview active.',err);}
+ drawHumanStage();
+}
+async function initAvatar(){return initHumanAvatarViewer('humanViewport');}
+async function initHumanAvatarViewer(hostId='humanViewport'){
+ const generation=++humanViewerGeneration;const host=document.getElementById(hostId);if(!host)return;
+ try{
+  const model=await ensureHumanModel();
+  if(generation!==humanViewerGeneration)return;
+  if(!document.getElementById(hostId))return;
+  if(humanStage)destroyAvatarRuntime();
+  const renderer=new THREE.WebGLRenderer({alpha:true,antialias:true,powerPreference:'low-power',preserveDrawingBuffer:true});
+  renderer.setPixelRatio(Math.min(1.5,window.devicePixelRatio||1));renderer.outputColorSpace=THREE.SRGBColorSpace;renderer.toneMapping=THREE.ACESFilmicToneMapping;
+  renderer.domElement.className='human-renderer';renderer.domElement.setAttribute('aria-label','Interactive realistic 3D human bust');host.innerHTML='';host.appendChild(renderer.domElement);
+  const scene=new THREE.Scene();scene.background=null;
+  scene.add(new THREE.HemisphereLight(0xfff5ef,0x82717c,1.65));
+  const key=new THREE.DirectionalLight(0xfff2e9,2.1);key.position.set(1.2,2.3,3);scene.add(key);
+  const fill=new THREE.DirectionalLight(0xdcc9f1,.8);fill.position.set(-2,1.3,1);scene.add(fill);
+  const rim=new THREE.DirectionalLight(0xffffff,.7);rim.position.set(-1,2,-2);scene.add(rim);
+  scene.add(model.group);
+  const camera=new THREE.PerspectiveCamera(24,1,.05,50);
+  const stage={host,renderer,scene,camera,canvas:renderer.domElement,yaw:0,zoom:1,disposed:false,frame:0,resizeObserver:null};humanStage=stage;
+  const resize=()=>drawHumanStage();const ro=new ResizeObserver(resize);ro.observe(host);stage.resizeObserver=ro;
+  let dragX=null;
+  renderer.domElement.addEventListener('pointerdown',e=>{dragX=e.clientX;renderer.domElement.setPointerCapture?.(e.pointerId);renderer.domElement.style.cursor='grabbing';});
+  renderer.domElement.addEventListener('pointermove',e=>{if(dragX===null)return;stage.yaw-=(e.clientX-dragX)*.009;dragX=e.clientX;drawHumanStage();});
+  renderer.domElement.addEventListener('pointerup',()=>{dragX=null;renderer.domElement.style.cursor='grab';});renderer.domElement.addEventListener('pointercancel',()=>{dragX=null;renderer.domElement.style.cursor='grab';});
+  renderer.domElement.addEventListener('wheel',e=>{e.preventDefault();stage.zoom=Math.max(.8,Math.min(1.35,stage.zoom+e.deltaY*.0005));drawHumanStage();},{passive:false});
+  const configKey=JSON.stringify(currentHumanConfig());if(configKey!==humanAppliedConfig){await model.setConfig(currentHumanConfig());humanAppliedConfig=configKey;}
+  if(generation!==humanViewerGeneration)return;
+  applyHumanVisualMode(humanPreviewMode);mountHumanControls();drawHumanStage();
+  const animate=()=>{if(!humanStage||humanStage!==stage||stage.disposed)return;stage.frame=requestAnimationFrame(animate);if(!dragX){model.group.rotation.y=Math.sin(performance.now()*.00035)*.008;}drawHumanStage();};
+  animate();
+ }catch(error){humanAssetError=error;host.innerHTML=`<div class="human-error"><strong>${state.language==='id'?'Model 3D belum dapat dimuat':'3D model could not be loaded'}</strong><p>${esc(error.message||String(error))}</p><small>${state.language==='id'?'Periksa koneksi internet. Mesh dan tekstur diambil dari repositori HumanForge yang dipatok versinya.':'Check your internet connection. Mesh and textures are loaded from a version-pinned HumanForge asset repository.'}</small></div>`;}
+}
+function randomizeHumanFace(){
+ if(!humanEditor)return;
+ const random=humanEditor.randomize();
+ // Keep the selected facial character realistic and inclusive: use the editor's own valid choices.
+ updateHumanConfig(random);humanPreviewMode='base';render();
+}
+function previewModeButton(mode){humanPreviewMode=mode;applyHumanVisualMode(mode);document.querySelectorAll('[data-preview-mode]').forEach(b=>b.classList.toggle('selected',b.dataset.previewMode===mode));}
+function humanSummary(){return state.language==='id'?'Mesh manusia 3D CC0':'CC0 human 3D mesh';}
 
 // --- Dashboard, profile, palette, products and share card -------------------------------------------
 function homePage(){
- const tasks=[['profile','stepProfile',!!state.profile.name],['avatar','stepAvatar',!!state.avatar],['skincare','stepSkin',state.skincare.done],['makeup','stepMakeup',state.makeup.done]];
+ const tasks=[['profile','stepProfile',!!state.profile.name],['avatar','stepAvatar',!!state.avatar.done],['skincare','stepSkin',state.skincare.done],['makeup','stepMakeup',state.makeup.done]];
  const done=tasks.filter(x=>x[2]).length;
  const menu=[['profile','♡','profileTitle','profileCopy'],['avatar','✿','avatarMenuTitle','avatarMenuCopy'],['skincare','❀','skinMenuTitle','skinMenuCopy'],['makeup','✧','makeupMenuTitle','makeupMenuCopy'],['palette','◉','paletteTitle','paletteCopy'],['products','▧','productTitle','productCopy']];
  return `<section class="page"><div class="hero-card"><div class="eyebrow">#CantikGakHarusSama</div><h1>${t('homeTitle',{name:esc(state.profile.name)})}</h1><p>${t('homeCopy')}</p><span class="pill" style="background:#fff2;color:white;border-color:#fff4">✦ ${state.xp} XP · ${state.badges.length} badges</span></div>
@@ -399,10 +592,13 @@ function homePage(){
  <div class="menu-cards">${menu.map(([id,ic,title,desc])=>`<button class="menu-card" data-page="${id}"><span class="emoji">${ic}</span><h3>${t(title)}</h3><p>${t(desc)}</p></button>`).join('')}</div></section>`;
 }
 function profilePage(){
- const p=state.profile;
+ const p=state.profile;const hc=currentHumanConfig();
+ const headwear=(hc.clothes||[]).find(x=>['hijab01','amira01'].includes(x));
+ const hairSummary=headwear?(headwear==='hijab01'?'Hijab':'Al-amira'):(hc.hair||'—').replaceAll('_',' ');
  const rows=[['name',t('nameLabel'),p.name],['age',t('ageLabel'),p.age?t('age'+p.age):''],['city',t('cityLabel'),p.city],['lifestyle',t('lifeLabel'),p.lifestyle?t('life'+({indoor:1,outdoor:2,mixed:3,active:4,changing:5}[p.lifestyle])):'']];
- return `<section class="page">${header(t('profileTitle'),t('profileCopy'),'BEAUTY PROFILE')}<div class="grid two"><div class="panel pad"><h2 class="section-title">${t('biodata')}</h2><div class="profile-grid">${rows.map(([k,label,value])=>`<div class="profile-field"><small>${label}</small><b>${esc(value||t('noAnswer'))}</b></div>`).join('')}</div><div class="actions" style="margin-top:18px"><button class="btn primary" id="editBio">${t('editProfile')}</button></div></div><div class="panel pad"><h2 class="section-title">${state.language==='id'?'Pilihan tersimpan':'Saved preferences'}</h2><div class="task-row"><div><strong>${t('stepAvatar')}</strong><small>${t(state.avatar.hairStyle==='hijab'?'hairHijab':'hair'+state.avatar.hairStyle[0].toUpperCase()+state.avatar.hairStyle.slice(1))}</small></div><button class="btn secondary" data-page="avatar">${t('edit')}</button></div><div class="task-row"><div><strong>${t('stepSkin')}</strong><small>${state.skincare.done?t('done'):t('noAnswer')}</small></div><button class="btn secondary" data-page="skincare">${t('edit')}</button></div><div class="task-row"><div><strong>${t('stepMakeup')}</strong><small>${state.makeup.done?t('done'):t('noAnswer')}</small></div><button class="btn secondary" data-page="makeup">${t('edit')}</button></div></div></div><div class="privacy" style="margin-top:18px">${t('localNote')} ${t('noFace')}</div></section>`;
+ return `<section class="page">${header(t('profileTitle'),t('profileCopy'),'BEAUTY PROFILE')}<div class="grid two"><div class="panel pad"><h2 class="section-title">${t('biodata')}</h2><div class="profile-grid">${rows.map(([k,label,value])=>`<div class="profile-field"><small>${label}</small><b>${esc(value||t('noAnswer'))}</b></div>`).join('')}</div><div class="actions" style="margin-top:18px"><button class="btn primary" id="editBio">${t('editProfile')}</button></div></div><div class="panel pad"><h2 class="section-title">${state.language==='id'?'Pilihan tersimpan':'Saved preferences'}</h2><div class="task-row"><div><strong>${t('stepAvatar')}</strong><small>${esc(`${hc.skin.replaceAll('_',' ')} · ${hairSummary}`)}</small></div><button class="btn secondary" data-page="avatar">${t('edit')}</button></div><div class="task-row"><div><strong>${t('stepSkin')}</strong><small>${state.skincare.done?t('done'):t('noAnswer')}</small></div><button class="btn secondary" data-page="skincare">${t('edit')}</button></div><div class="task-row"><div><strong>${t('stepMakeup')}</strong><small>${state.makeup.done?t('done'):t('noAnswer')}</small></div><button class="btn secondary" data-page="makeup">${t('edit')}</button></div></div></div><div class="privacy" style="margin-top:18px">${t('localNote')} ${t('noFace')}</div></section>`;
 }
+
 function palettePage(){
  const p=state.palette;const color=`hsla(${p.h},${p.s}%,${p.l}%,${p.a/100})`;
  const shades=[0,30,180,330].map((x,i)=>`hsla(${(p.h+x)%360},${p.s}%,${Math.max(15,Math.min(90,p.l+(i===1?14:i===2?-12:0)))}%,${p.a/100})`);
@@ -416,21 +612,23 @@ function productList(){
 }
 function scoreProducts(category){
  const answers=category==='skincare'?state.skincare.answers:state.makeup.answers;
+ const has=(field,value)=>{const got=answers[field];return Array.isArray(got)?got.includes(value):got===value;};
  return CATALOGUE.filter(p=>p.category===category).map(p=>{
   let score=0;const tags=p.tags||[];
   const add=(tag,n=2)=>{if(tags.includes(tag))score+=n;};
   if(category==='skincare'){
-   if(answers.concerns?.includes('dehydration')||answers.goal==='hydrate')add('hydration',5);
-   if(answers.sun==='often'||answers.goal==='sun')add('sun-care',6);
-   if(answers.texture==='watery')add('essence',4);if(answers.texture==='serum')add('serum',4);if(answers.texture==='cream')add('hydration',3);if(answers.texture==='foam')add('cleanse',3);
-   if(answers.goal==='clean')add('cleanse',4);if(answers.time==='quick')add('sun-care',2);
+   if(has('concerns','dehydration')||has('goal','hydrate'))add('hydration',5);
+   if(has('sun','often')||has('goal','sun'))add('sun-care',6);
+   if(has('texture','watery'))add('essence',4);if(has('texture','serum'))add('serum',4);if(has('texture','cream'))add('hydration',3);if(has('texture','foam'))add('cleanse',3);
+   if(has('goal','clean'))add('cleanse',4);if(has('time','quick'))add('sun-care',2);
   } else {
-   if(answers.finish==='dewy')add('glow',5);if(answers.finish==='matte')add('matte',5);if(answers.finish==='radiant')add('radiant',5);
-   if(answers.colour==='contrast')add('contrast',5);if(answers.focus==='lips')add('lips',6);if(answers.focus==='cheeks')add('cheek',6);if(answers.focus==='base')add('foundation',5);if(answers.focus==='base')add('base',3);
+   if(has('finish','dewy'))add('glow',5);if(has('finish','matte'))add('matte',5);if(has('finish','radiant'))add('radiant',5);
+   if(has('colour','contrast'))add('contrast',5);if(has('focus','lips'))add('lips',6);if(has('focus','cheeks'))add('cheek',6);if(has('focus','base')){add('foundation',5);add('base',3);}
   }
   return {p,score};
  }).sort((a,b)=>b.score-a.score).slice(0,3).map(x=>x.p);
 }
+
 function productCards(items){
  return items.map(p=>`<article class="product-card"><div class="product-image"><img src="${esc(p.image)}" alt="${esc(p.name)} product packshot" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.display='none';this.nextElementSibling.style.display='block'"><div class="missing">${esc(p.name)}</div><span class="product-category">${p.category==='makeup'?t('makeup'):t('skin')}</span></div><h3>${esc(p.name)}</h3><div class="product-meta">${esc(p.size||'')}${p.shades?` · ${p.shades} ${state.language==='id'?'warna':'shades'}`:''}</div><div class="product-price">${formatMoney(p.price)}</div><p>${esc(p.description)}</p><div class="product-actions"><a class="btn primary" href="${esc(p.url)}">${state.language==='id'?'Lihat produk':'View product'} ↗</a><button class="btn secondary" data-save-product="${p.id}">${state.savedProducts.includes(p.id)?'✓ '+t('saved'):'♡ '+t('savePick')}</button></div><div class="product-meta" style="margin-top:9px">${state.language==='id'?'Sumber foto':'Photo source'}: <a href="${esc(p.imageSource)}">${esc(p.source||'Retailer')}</a></div></article>`).join('');
 }
@@ -441,25 +639,85 @@ function productsPage(){
  ${makeupMatches.length?`<div class="panel pad" style="margin-top:18px"><h2 class="section-title">${state.language==='id'?'Eksplorasi makeup untuk gayamu':'Makeup to explore'}</h2><div class="product-grid">${productCards(makeupMatches)}</div></div>`:''}
  <div class="catalogue-tools"><div class="filters"><button class="chip ${productFilter==='all'?'selected':''}" data-filter="all">${t('all')}</button><button class="chip ${productFilter==='skincare'?'selected':''}" data-filter="skincare">${t('skin')}</button><button class="chip ${productFilter==='makeup'?'selected':''}" data-filter="makeup">${t('makeup')}</button></div><input class="searchbox" id="productSearch" placeholder="${t('search')}" value="${esc(productSearch)}"></div><div class="product-grid" id="catalogueGrid">${productCards(productList())}</div><p class="small muted" style="margin-top:16px">${state.language==='id'?'Harga dan ketersediaan dapat berubah. Pastikan data produk dan hak penggunaan foto sebelum kampanye publik.':'Prices and availability may change. Confirm product details and image permissions before a public campaign.'}</p></section>`;
 }
+const ANSWER_LABELS = {
+ id:{
+  feel:{dry:'Cenderung kering / terasa tertarik',oily:'Cenderung berminyak / mudah mengilap',combo:'Kombinasi',normal:'Cenderung seimbang',sensitive:'Mudah bereaksi'},
+  concerns:{dehydration:'Kulit terasa kurang lembap',texture:'Tekstur tidak merata',breakouts:'Jerawat / breakout',redness:'Kemerahan / tidak nyaman',pores:'Tampilan pori',dullness:'Kulit tampak kusam',none:'Tidak ada fokus khusus'},
+  goal:{hydrate:'Kenyamanan dan hidrasi',calm:'Rutinitas yang terasa menenangkan',clean:'Rasa bersih dan segar',sun:'Konsistensi sun-care harian',simple:'Rutinitas sederhana'},
+  time:{quick:'Sekitar 2 menit',medium:'5–10 menit',slow:'Ritual lebih panjang'},sun:{often:'Hampir setiap hari',sometimes:'Beberapa hari seminggu',rare:'Jarang'},
+  texture:{watery:'Cair dan ringan',serum:'Serum lembut',cream:'Krim rich dan nyaman',foam:'Berbusa / segar',any:'Terbuka untuk mencoba'},
+  finish:{dewy:'Glowy dan lembap',matte:'Matte lembut',radiant:'Bercahaya',satin:'Satin',mix:'Sesuai suasana hati'},
+  style:{natural:'Fresh dan natural',minimal:'Minimal dan rapi',romantic:'Romantis lembut',bold:'Bold dan ekspresif',experimental:'Eksperimental'},
+  focus:{base:'Base / complexion',eyes:'Mata',cheeks:'Pipi',lips:'Bibir',all:'Full look'},
+  colour:{harmony:'Warna harmonis',contrast:'Kontras warna',mono:'Palet monokrom',seasonal:'Mengikuti suasana hati'},
+  coverage:{sheer:'Tipis / ringan',medium:'Medium',full:'Full coverage',none:'Sering tanpa base'},
+  feeling:{play:'Playful dan kreatif',confident:'Percaya diri',comfortable:'Nyaman dengan diri sendiri',different:'Bebas menjadi berbeda'}
+ },
+ en:{
+  feel:{dry:'Dry / tight-feeling',oily:'Oil-prone / shiny',combo:'Combination',normal:'Mostly balanced',sensitive:'Easily reactive'},
+  concerns:{dehydration:'Dehydration',texture:'Uneven texture',breakouts:'Breakouts',redness:'Redness / discomfort',pores:'Visible pores',dullness:'Dull-looking skin',none:'No specific focus'},
+  goal:{hydrate:'Comfort and hydration',calm:'A calmer-feeling routine',clean:'Fresh, clean finish',sun:'Daily sun-care consistency',simple:'A simpler routine'},
+  time:{quick:'Around 2 minutes',medium:'5–10 minutes',slow:'A longer ritual'},sun:{often:'Most days',sometimes:'A few days a week',rare:'Rarely'},
+  texture:{watery:'Watery and light',serum:'Silky serum',cream:'Creamy and cushiony',foam:'Foamy / fresh',any:'Open to anything'},
+  finish:{dewy:'Dewy',matte:'Soft matte',radiant:'Radiant',satin:'Satin',mix:'Depends on mood'},
+  style:{natural:'Fresh and natural',minimal:'Minimal and polished',romantic:'Soft romantic',bold:'Bold and expressive',experimental:'Experimental'},
+  focus:{base:'Base / complexion',eyes:'Eyes',cheeks:'Cheeks',lips:'Lips',all:'Full look'},
+  colour:{harmony:'Harmonious colours',contrast:'Unexpected contrast',mono:'Monochrome palette',seasonal:'Mood-led colours'},
+  coverage:{sheer:'Sheer / light',medium:'Medium',full:'Full coverage',none:'Skip base products'},
+  feeling:{play:'Playful and creative',confident:'Confident',comfortable:'Comfortable in my own skin',different:'Free to be different'}
+ }
+};
+function prettyAnswers(field,value){
+ const list=Array.isArray(value)?value:[value].filter(Boolean);const dict=(ANSWER_LABELS[state.language]||ANSWER_LABELS.id)[field]||{};
+ return list.map(v=>dict[v]||v).join(', ')||'—';
+}
+function skinArchetype(){
+ const a=state.skincare.answers||{};const concerns=Array.isArray(a.concerns)?a.concerns:[a.concerns].filter(Boolean);const goals=Array.isArray(a.goal)?a.goal:[a.goal].filter(Boolean);
+ if(concerns.includes('texture'))return state.language==='id'?'Si Penjelajah Tekstur':'The Texture Explorer';
+ if(concerns.includes('dehydration')||goals.includes('hydrate'))return state.language==='id'?'Si Pencari Hidrasi':'The Hydration Seeker';
+ if(concerns.includes('redness')||a.feel==='sensitive')return state.language==='id'?'Si Perawat Lembut':'The Gentle Care Curator';
+ if(concerns.includes('breakouts'))return state.language==='id'?'Si Penata Rutinitas':'The Routine Curator';
+ return state.language==='id'?'Si Penjaga Keseimbangan':'The Balance Keeper';
+}
+function makeupArchetype(){
+ const a=state.makeup.answers||{};const styles=Array.isArray(a.style)?a.style:[a.style].filter(Boolean);const colours=Array.isArray(a.colour)?a.colour:[a.colour].filter(Boolean);
+ if(styles.includes('bold')||styles.includes('experimental')||colours.includes('contrast'))return state.language==='id'?'Seniman Kontras':'The Contrast Artist';
+ if(styles.includes('romantic'))return state.language==='id'?'Romantis Lembut':'The Soft Romantic';
+ if(styles.includes('minimal'))return state.language==='id'?'Minimalis Modern':'The Modern Minimalist';
+ if(styles.includes('natural'))return state.language==='id'?'Ekspresi Natural':'The Fresh Expressionist';
+ return state.language==='id'?'Eksplorator Gaya':'The Look Explorer';
+}
+function detailList(items){return `<ul class="analysis-list">${items.map(x=>`<li>${x}</li>`).join('')}</ul>`;}
 function passportPage(){
- return `<section class="page">${header(t('passportTitle'),t('passportCopy'),'YOUR BEAUTY PASSPORT')}<div class="grid two" style="align-items:start"><div class="passport-card" id="passportCard"><span class="eyebrow" style="color:#f4d8e1">SHISEIDO BEAUTY COMPANION</span><h2>${esc(state.profile.name)}’s<br>Beauty Passport</h2><div class="passport-avatar">✿</div><div class="eyebrow" style="color:#f1ceda">#CantikGakHarusSama</div><p>${state.language==='id'?'Beda wajah, sama berharganya.':'Different faces. Equal beauty.'}</p><p class="small">${state.skincare.done?'✦ Skincare profile':''} ${state.makeup.done?'✦ Makeup profile':''}</p></div><div class="panel pad"><div class="grid three"><div class="stat"><b>${state.xp}</b><span>${t('points')}</span></div><div class="stat"><b>${state.badges.length}</b><span>${t('earned')}</span></div><div class="stat"><b>${state.savedProducts.length}</b><span>${t('picks')}</span></div></div><h2 class="section-title" style="margin-top:20px">${state.language==='id'?'Lencana perjalanan':'Journey badges'}</h2>${state.badges.length?state.badges.map(b=>`<span class="achievement">✦ ${esc(b)}</span>`).join(''):`<p class="small muted">${t('noAnswer')}</p>`}<div class="actions" style="margin-top:18px"><button class="btn primary" id="downloadCard">${t('createCard')}</button><button class="btn secondary" id="downloadVideo">${t('createVideo')}</button></div><div class="privacy" style="margin-top:18px">${t('localNote')}</div><button class="btn tertiary" id="clearData" style="margin-top:15px">${t('clear')}</button></div></div></section>`;
+ const s=state.skincare.answers||{},m=state.makeup.answers||{};const concerns=Array.isArray(s.concerns)?s.concerns:[s.concerns].filter(Boolean);const focus=Array.isArray(m.focus)?m.focus:[m.focus].filter(Boolean);
+ const skinType=prettyAnswers('feel',s.feel)||t('noAnswer');
+ const style=(m.style||'natural');
+ const skinDetails=[`${state.language==='id'?'Kondisi yang kamu pilih':'Self-selected skin feel'}: ${skinType}.`,`${state.language==='id'?'Fokus yang dipilih':'Selected focus'}: ${prettyAnswers('concerns',concerns)}.`,`${state.language==='id'?'Tujuan rutinitas':'Routine goals'}: ${prettyAnswers('goal',s.goal)}.`,`${state.language==='id'?'Waktu realistis':'Realistic routine time'}: ${prettyAnswers('time',s.time)}.`,`${state.language==='id'?'Paparan matahari':'Sun exposure'}: ${prettyAnswers('sun',s.sun)}.`,`${state.language==='id'?'Preferensi tekstur':'Texture preference'}: ${prettyAnswers('texture',s.texture)}.`,state.language==='id'?'Saran pengalaman: prioritaskan rutinitas yang realistis dan nyaman; uji produk baru satu per satu sesuai petunjuk produk.':'Experience suggestion: prioritise a realistic, comfortable routine; introduce new products one at a time and follow product directions.'];
+ const makeupDetails=[`${state.language==='id'?'Finish pilihan':'Chosen finish'}: ${prettyAnswers('finish',m.finish)}.`,`${state.language==='id'?'Gaya':'Style'}: ${prettyAnswers('style',style)}.`,`${state.language==='id'?'Area fokus':'Focus areas'}: ${prettyAnswers('focus',focus)}.`,`${state.language==='id'?'Arah warna':'Colour direction'}: ${prettyAnswers('colour',m.colour)}.`,`${state.language==='id'?'Coverage':'Coverage'}: ${prettyAnswers('coverage',m.coverage)}.`,`${state.language==='id'?'Mood ekspresi':'Expression mood'}: ${prettyAnswers('feeling',m.feeling)}.`,state.language==='id'?'Saran eksplorasi: gunakan warna dan tekstur sebagai pilihan kreatif, bukan aturan tentang warna kulit yang pantas.':'Exploration note: treat colours and finishes as creative choices, never as rules about which skin tones are acceptable.'];
+ return `<section class="page">${header(t('passportTitle'),state.language==='id'?'Kartu, profil personal, dan analisis preferensi skincare serta makeup-mu.':'Your shareable card and complete skincare and makeup preference analysis.','YOUR BEAUTY PROFILE')}
+  <div class="result-layout">
+   <div class="passport-card result-card" id="passportCard"><div class="passport-topline">SHISEIDO BEAUTY COMPANION <span>VINTAGE GIRLS</span></div><h2>${esc(state.profile.name||'Beauty Muse')}<br><em>${state.language==='id'?'Profil Kecantikanku':'My Beauty Profile'}</em></h2><div class="passport-avatar result-avatar-wrap"><div id="humanResultViewport" class="human-viewport result-viewport"><div class="human-loading"><span class="loader-orb"></span>3D</div></div></div><div class="result-signatures"><div><small>SKIN SIGNATURE</small><strong>${skinArchetype()}</strong></div><div><small>MAKEUP SIGNATURE</small><strong>${makeupArchetype()}</strong></div></div><div class="passport-slogan">#CantikGakHarusSama<br><span>${state.language==='id'?'Beda wajah, sama berharganya.':'Different faces. Equal beauty.'}</span></div></div>
+   <div class="result-analysis"><div class="panel pad"><div class="eyebrow">${state.language==='id'?'RINGKASAN PROFIL':'PROFILE SUMMARY'}</div><h2 class="section-title">${state.language==='id'?'Analisis lengkapmu':'Your complete analysis'}</h2><div class="profile-grid"><div class="profile-field"><small>${state.language==='id'?'Skin type pilihan':'Selected skin feel'}</small><b>${esc(skinType)}</b></div><div class="profile-field"><small>${state.language==='id'?'Gaya makeup':'Makeup style'}</small><b>${esc(prettyAnswers('style',style))}</b></div><div class="profile-field"><small>SKIN SIGNATURE</small><b>${skinArchetype()}</b></div><div class="profile-field"><small>MAKEUP SIGNATURE</small><b>${makeupArchetype()}</b></div></div><div class="actions" style="margin-top:16px"><button class="btn primary" id="downloadCard">${t('createCard')}</button><button class="btn secondary" id="downloadVideo">${t('createVideo')}</button>${!state.completed?`<button class="btn tertiary" id="finishJourney">${state.language==='id'?'Selesaikan & simpan perjalanan':'Complete journey'} →</button>`:`<button class="btn tertiary" data-page="home">${state.language==='id'?'Ke beranda':'Dashboard'} →</button>`}</div><p class="tiny muted" style="margin-top:10px">${state.language==='id'?'Kartu dibuat di browser. Preview visual bukan diagnosis, hasil klinis, atau prediksi efek produk.':'The card is generated in your browser. Visual previews are not diagnoses, clinical results or product outcome predictions.'}</p></div>
+    <div class="panel pad analysis-panel"><div class="analysis-title"><div><div class="eyebrow">01 · SKINCARE</div><h2 class="section-title">${skinArchetype()}</h2></div><button class="btn tertiary" data-page="skincare">${t('edit')}</button></div><p class="section-copy">${state.language==='id'?'Pola pilihan dan preferensi rutinitas yang kamu ceritakan.':'A pattern summary of the routine preferences you shared.'}</p>${detailList(skinDetails.slice(0,3))}<details class="deep-analysis"><summary>${state.language==='id'?'Buka analisis mendalam skincare':'Open in-depth skincare analysis'}</summary>${detailList(skinDetails)}</details></div>
+    <div class="panel pad analysis-panel"><div class="analysis-title"><div><div class="eyebrow">02 · MAKEUP</div><h2 class="section-title">${makeupArchetype()}</h2></div><button class="btn tertiary" data-page="makeup">${t('edit')}</button></div><p class="section-copy">${state.language==='id'?'Arah finish, warna, coverage, dan ekspresi yang kamu pilih.':'Your selected finish, colour direction, coverage and expression.'}</p>${detailList(makeupDetails.slice(0,3))}<details class="deep-analysis"><summary>${state.language==='id'?'Buka analisis mendalam makeup':'Open in-depth makeup analysis'}</summary>${detailList(makeupDetails)}</details></div>
+    <div class="panel pad"><div class="eyebrow">${state.language==='id'?'MODEL WAJAH':'FACE MODEL'}</div><h2 class="section-title">${state.language==='id'?'Lihat lagi hasil preview':'Review your face preview'}</h2><div class="result-preview-controls"><button class="chip ${humanPreviewMode==='base'?'selected':''}" data-preview-mode="base">${state.language==='id'?'Awal':'Baseline'}</button><button class="chip ${humanPreviewMode==='skin'?'selected':''}" data-preview-mode="skin">${state.language==='id'?'Skincare':'Skincare'}</button><button class="chip ${humanPreviewMode==='makeup'?'selected':''}" data-preview-mode="makeup">${state.language==='id'?'Makeup':'Makeup'}</button><button class="btn secondary" data-page="avatar">${state.language==='id'?'Ubah wajah':'Edit face'}</button></div></div>
+   </div>
+  </div>
+  <div class="panel pad" style="margin-top:18px"><div class="grid three"><div class="stat"><b>${state.xp}</b><span>${t('points')}</span></div><div class="stat"><b>${state.badges.length}</b><span>${t('earned')}</span></div><div class="stat"><b>${state.savedProducts.length}</b><span>${t('picks')}</span></div></div><h2 class="section-title" style="margin-top:20px">${state.language==='id'?'Lencana perjalanan':'Journey badges'}</h2>${state.badges.length?state.badges.map(b=>`<span class="achievement">✦ ${esc(b)}</span>`).join(''):`<p class="small muted">${t('noAnswer')}</p>`}<div class="privacy" style="margin-top:18px">${t('localNote')}</div><button class="btn tertiary" id="clearData" style="margin-top:15px">${t('clear')}</button></div>
+ </section>`;
 }
-function finishPage(){
- return `<section class="page step-shell"><div class="panel step-main"><div class="eyebrow">✦ ${t('done')}</div><h1>${t('finishTitle')}</h1><p>${t('finishCopy')}</p><div class="actions"><button class="btn primary" id="finishJourney">${t('start')} →</button></div></div><aside class="panel step-side"><div class="eyebrow">YOUR JOURNEY</div><div class="task-row"><strong>${t('stepProfile')}</strong><span class="status-badge">✓</span></div><div class="task-row"><strong>${t('stepAvatar')}</strong><span class="status-badge">✓</span></div><div class="task-row"><strong>${t('stepSkin')}</strong><span class="status-badge">✓</span></div><div class="task-row"><strong>${t('stepMakeup')}</strong><span class="status-badge">✓</span></div></aside></section>`;
-}
+function finishPage(){return passportPage();}
 function makeShareCanvas(){
  const c=document.createElement('canvas');c.width=1080;c.height=1350;const ctx=c.getContext('2d');
- const g=ctx.createLinearGradient(0,0,1080,1350);g.addColorStop(0,'#5d3551');g.addColorStop(.55,'#9c6680');g.addColorStop(1,'#dfb3bd');ctx.fillStyle=g;ctx.fillRect(0,0,1080,1350);
- for(let i=0;i<18;i++){ctx.beginPath();ctx.arc(90+(i*173)%900,100+(i*211)%1100,18+(i%4)*13,0,Math.PI*2);ctx.strokeStyle='#ffffff22';ctx.lineWidth=2;ctx.stroke();}
- ctx.textAlign='center';ctx.fillStyle='#f7e4eb';ctx.font='bold 25px Arial';ctx.fillText('SHISEIDO BEAUTY COMPANION',540,95);
- ctx.fillStyle='#fff';ctx.font='72px Georgia';ctx.fillText(`${state.profile.name}’s`,540,230);ctx.font='82px Georgia';ctx.fillText('Beauty Passport',540,325);
- const avatarGradient=ctx.createLinearGradient(350,400,730,830);avatarGradient.addColorStop(0,state.avatar.skin);avatarGradient.addColorStop(1,state.avatar.hair);
- ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(540,635,205,0,Math.PI*2);ctx.fill();ctx.fillStyle=avatarGradient;ctx.beginPath();ctx.arc(540,620,148,0,Math.PI*2);ctx.fill();
- ctx.fillStyle=state.avatar.hair;ctx.beginPath();ctx.ellipse(540,535,146,90,0,Math.PI,Math.PI*2);ctx.fill();
- ctx.fillStyle=state.avatar.eyes;ctx.beginPath();ctx.arc(485,625,13,0,Math.PI*2);ctx.arc(595,625,13,0,Math.PI*2);ctx.fill();ctx.fillStyle=state.avatar.lip;ctx.beginPath();ctx.ellipse(540,690,35,10,0,0,Math.PI*2);ctx.fill();
- ctx.fillStyle='#fff';ctx.font='bold 28px Arial';ctx.fillText('YOUR BEAUTY STORY',540,930);
- ctx.font='40px Georgia';ctx.fillText(state.skincare.done?'Skincare explorer':'A story in progress',540,1010);ctx.font='32px Georgia';ctx.fillText(state.makeup.done?'Makeup expressionist':'',540,1065);
- ctx.font='bold 35px Arial';ctx.fillText('#CantikGakHarusSama',540,1235);ctx.font='21px Arial';ctx.fillText('BEDA WAJAH, SAMA BERHARGANYA.',540,1280);return c;
+ const g=ctx.createLinearGradient(0,0,1080,1350);g.addColorStop(0,'#503247');g.addColorStop(.55,'#9b637c');g.addColorStop(1,'#e2b8c4');ctx.fillStyle=g;ctx.fillRect(0,0,1080,1350);
+ for(let i=0;i<20;i++){ctx.beginPath();ctx.arc(90+(i*173)%900,80+(i*211)%1160,15+(i%4)*13,0,Math.PI*2);ctx.strokeStyle='#ffffff24';ctx.lineWidth=2;ctx.stroke();}
+ ctx.textAlign='center';ctx.fillStyle='#f8e7ed';ctx.font='bold 23px Arial';ctx.fillText('SHISEIDO BEAUTY COMPANION · VINTAGE GIRLS',540,76);
+ ctx.fillStyle='#fff';ctx.font='70px Georgia';ctx.fillText(`${state.profile.name||'Your'}’s`,540,180);ctx.font='78px Georgia';ctx.fillText('Beauty Profile',540,265);
+ ctx.fillStyle='#fff';ctx.beginPath();ctx.roundRect(300,320,480,500,34);ctx.fill();
+ try{const live=humanStage?.renderer?.domElement;if(live){ctx.save();ctx.beginPath();ctx.roundRect(320,340,440,460,26);ctx.clip();ctx.drawImage(live,320,340,440,460);ctx.restore();}else throw new Error('No live canvas');}
+ catch{ctx.fillStyle='#c995a7';ctx.beginPath();ctx.ellipse(540,560,145,175,0,0,Math.PI*2);ctx.fill();ctx.fillStyle='#563847';ctx.font='bold 24px Arial';ctx.fillText('3D BEAUTY MUSE',540,570);}
+ ctx.fillStyle='#fff';ctx.font='bold 22px Arial';ctx.fillText('SKIN SIGNATURE',540,885);ctx.font='38px Georgia';ctx.fillText(skinArchetype(),540,930);ctx.font='bold 22px Arial';ctx.fillText('MAKEUP SIGNATURE',540,1000);ctx.font='38px Georgia';ctx.fillText(makeupArchetype(),540,1045);
+ ctx.font='bold 35px Arial';ctx.fillText('#CantikGakHarusSama',540,1210);ctx.font='22px Arial';ctx.fillText('BEDA WAJAH, SAMA BERHARGANYA.',540,1260);return c;
 }
 function downloadBlob(blob,name){const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);}
 function downloadPNG(){makeShareCanvas().toBlob(blob=>blob&&downloadBlob(blob,'beauty-passport.png'),'image/png');addPoints(10,'Storyteller');toast(t('copied'));}
@@ -478,39 +736,45 @@ function render() {
     const step=Number(state.pipelineStep||0);
     if (step<4) { bioIndex=step;main.innerHTML=renderBioStep();return; }
     if (step===4) { state.page='avatar';main.innerHTML=avatarPage();initAvatar();return; }
-    if (step===5) { quizKind='skincare';quizIndex=state.skincare.index||0;main.innerHTML=renderQuizPage('skincare',true);return; }
-    if (step===6) { quizKind='makeup';quizIndex=state.makeup.index||0;main.innerHTML=renderQuizPage('makeup',true);return; }
-    if (step>=7) { main.innerHTML=finishPage();return; }
+    if (step===5) { quizKind='skincare';quizIndex=state.skincare.index||0;main.innerHTML=renderQuizPage('skincare',true);initHumanAvatarViewer();return; }
+    if (step===6) { quizKind='makeup';quizIndex=state.makeup.index||0;main.innerHTML=renderQuizPage('makeup',true);initHumanAvatarViewer();return; }
+    if (step>=7) { main.innerHTML=finishPage();initHumanAvatarViewer('humanResultViewport');return; }
   }
   const page=state.page||'home';
   const map={home:homePage,profile:profilePage,avatar:avatarPage,skincare:()=>renderQuizPage('skincare'),makeup:()=>renderQuizPage('makeup'),palette:palettePage,products:productsPage,passport:passportPage};
   if (page==='avatar') {main.innerHTML=avatarPage();initAvatar();return;}
-  if (page==='skincare'||page==='makeup') {quizKind=page;quizIndex=state[page].index||0;main.innerHTML=renderQuizPage(page);return;}
+  if (page==='skincare'||page==='makeup') {quizKind=page;quizIndex=state[page].index||0;main.innerHTML=renderQuizPage(page);initHumanAvatarViewer();return;}
   main.innerHTML=(map[page]||homePage)();
+  if(page==='passport')initHumanAvatarViewer('humanResultViewport');
 }
+
+function renderPreviewModeLabels(){document.querySelectorAll('[data-preview-mode]').forEach(b=>b.classList.toggle('selected',b.dataset.previewMode===humanPreviewMode));}
 
 // --- Events -----------------------------------------------------------------------------------------
 document.addEventListener('click', e=>{
- const page=e.target.closest('[data-page]');if(page&&state.completed){if(page.dataset.page==='skincare'||page.dataset.page==='makeup'){quizIndex=0;state[page.dataset.page].index=0;}setPage(page.dataset.page);return;}
+ const page=e.target.closest('[data-page]');if(page&&(state.completed||Number(state.pipelineStep)>=7)){if(page.dataset.page==='skincare'||page.dataset.page==='makeup'){quizIndex=0;state[page.dataset.page].index=0;}setPage(page.dataset.page);return;}
  const bioOpt=e.target.closest('[data-bio-option]');if(bioOpt){state.profile.lifestyle=bioOpt.dataset.bioOption;persist();render();return;}
  if(e.target.closest('#bioNext')){saveBioAndContinue();return;}
  if(e.target.closest('#bioSkip')){saveBioAndContinue(true);return;}
  if(e.target.closest('#saveAvatar')){
+  state.avatar.done=true;
   if(!state.badges.includes('Muse Maker')) addPoints(20,'Muse Maker');
-  if(!state.completed){state.pipelineStep=5;state.page='skincare';state.skincare.index=0;persist();render();}
+  if(!state.completed && state.pipelineStep<7){state.pipelineStep=5;state.page='skincare';state.skincare.index=0;persist();render();}
+  else if(!state.completed){state.page='finish';persist();render();}
   else{persist();toast(t('avatarSaved'));}
   return;
  }
- if(e.target.closest('#resetAvatar')){state.avatar={...DEFAULT_AVATAR};persist();render();toast(state.language==='id'?'Avatar direset.':'Avatar reset.');return;}
- if(e.target.closest('#randomAvatar')){randomizeAvatar();return;}
- if(e.target.closest('#toggleGlasses')){state.avatar.glasses=!state.avatar.glasses;persist();render();return;}
- if(e.target.closest('#toggleEarrings')){state.avatar.earrings=!state.avatar.earrings;persist();render();return;}
- const hs=e.target.closest('[data-hair-style]');if(hs){state.avatar.hairStyle=hs.dataset.hairStyle;persist();render();return;}
- const ac=e.target.closest('[data-avatar-color]');if(ac){const key=ac.dataset.avatarColor;state.avatar[key]=ac.dataset.color;persist();render();return;}
+ if(e.target.closest('#resetAvatar')){state.avatar.humanConfig=clone(DEFAULT_HUMAN_CONFIG);humanPreviewMode='base';persist();render();toast(state.language==='id'?'Wajah direset.':'Face reset.');return;}
+ if(e.target.closest('#randomAvatar')){randomizeHumanFace();return;}
+ const tab=e.target.closest('[data-human-tab]');if(tab){humanSection=tab.dataset.humanTab;state.avatar.humanSection=humanSection;persist();mountHumanControls();return;}
+ const hc=e.target.closest('[data-human-choice]');if(hc){const value=hc.dataset.humanValue==='__none__'?null:hc.dataset.humanValue;applyHumanControl(hc.dataset.humanSection,hc.dataset.humanChoice,value);return;}
+ const hcp=e.target.closest('[data-human-color-pick]');if(hcp){applyHumanControl(hcp.dataset.humanSection,hcp.dataset.humanColorPick,hcp.dataset.humanValue);return;}
+ const mz=e.target.closest('[data-makeup-zone]');if(mz){const zone=mz.dataset.makeupZone;state.makeup.look[zone]=!state.makeup.look[zone];persist();if(humanPreviewMode==='makeup')applyHumanVisualMode('makeup');render();return;}
+ const pm=e.target.closest('[data-preview-mode]');if(pm){previewModeButton(pm.dataset.previewMode);renderPreviewModeLabels();return;}
  const ans=e.target.closest('[data-quiz-answer]');if(ans){const questions=Q[quizKind];const q=questions[quizIndex];const val=ans.dataset.quizAnswer;let current=state[quizKind].answers[q.id]??(q.multi?[]:'');if(q.multi){current=current.includes(val)?current.filter(x=>x!==val):[...current,val];}else current=val;state[quizKind].answers[q.id]=current;state[quizKind].index=quizIndex;persist();render();return;}
  if(e.target.closest('#quizBack')){quizIndex=Math.max(0,quizIndex-1);state[quizKind].index=quizIndex;persist();render();return;}
  if(e.target.closest('#quizNext')){const questions=Q[quizKind],q=questions[quizIndex],v=state[quizKind].answers[q.id];if(!v||(Array.isArray(v)&&!v.length))return;if(quizIndex<questions.length-1){quizIndex++;state[quizKind].index=quizIndex;persist();render();}else finishQuiz(quizKind);return;}
- if(e.target.closest('#finishJourney')){state.completed=true;state.pipelineStep=8;state.page='home';addPoints(25,'Journey Starter');persist();render();toast(state.language==='id'?'Perjalanan dimulai!':'Your journey begins!');return;}
+ if(e.target.closest('#finishJourney')){state.completed=true;state.pipelineStep=8;state.page='passport';addPoints(25,'Journey Starter');persist();render();toast(state.language==='id'?'Beauty Passport siap dibagikan!':'Your Beauty Passport is ready!');return;}
  if(e.target.closest('#editBio')){bioEditing=true;bioIndex=0;render();return;}
  if(e.target.closest('#savePalette')){state.palettes.push({...state.palette,name:`Palette ${state.palettes.length+1}`});addPoints(10,'Colour Collector');persist();render();return;}
  if(e.target.closest('#rotateHue')){state.palette.h=(state.palette.h+30)%360;persist();render();return;}
@@ -524,7 +788,9 @@ document.addEventListener('click', e=>{
 });
 
 document.addEventListener('input',e=>{
- const range=e.target.closest('[data-avatar-range]');if(range){const key=range.dataset.avatarRange;state.avatar[key]=Number(range.value);const out=range.parentElement.querySelector('output');if(out)out.textContent=Number(range.value).toFixed(2);persist();rebuildAvatarSoon();return;}
+ const humanRange=e.target.closest('[data-human-range]');if(humanRange){const control=findHumanControl(humanRange.dataset.humanSection,humanRange.dataset.humanRange);if(control){const updated=control.apply(currentHumanConfig(),Number(humanRange.value));state.avatar.humanConfig=updated;persist();const out=humanRange.parentElement.querySelector('output');if(out)out.textContent=Number(humanRange.value).toFixed(2);clearTimeout(humanConfigTimer);humanConfigTimer=setTimeout(async()=>{try{if(humanAvatar){await humanAvatar.setConfig(currentHumanConfig());humanAppliedConfig=JSON.stringify(currentHumanConfig());applyHumanVisualMode(humanPreviewMode);drawHumanStage();}}catch(err){console.warn(err);}},70);}return;}
+ const humanColor=e.target.closest('[data-human-color]');if(humanColor){applyHumanControl(humanColor.dataset.humanSection,humanColor.dataset.humanColor,humanColor.value);return;}
+ const makeupLook=e.target.closest('[data-makeup-look]');if(makeupLook){const key=makeupLook.dataset.makeupLook;state.makeup.look[key]=key==='intensity'?Number(makeupLook.value):makeupLook.value;const out=makeupLook.parentElement.querySelector('output');if(out&&key==='intensity')out.textContent=`${makeupLook.value}%`;persist();if(humanPreviewMode==='makeup')applyHumanVisualMode('makeup');return;}
  const pal=e.target.closest('[data-palette]');if(pal){state.palette[pal.dataset.palette]=Number(pal.value);const out=pal.parentElement.querySelector('output');if(out)out.textContent=pal.dataset.palette==='h'?`${pal.value}°`:`${pal.value}%`;const p=state.palette;const color=`hsla(${p.h},${p.s}%,${p.l}%,${p.a/100})`;const mainColor=document.getElementById('paletteMainColor');if(mainColor)mainColor.style.background=color;const swatches=document.getElementById('paletteSwatchPreview');if(swatches){const shades=[0,30,180,330].map((x,i)=>`hsla(${(p.h+x)%360},${p.s}%,${Math.max(15,Math.min(90,p.l+(i===1?14:i===2?-12:0)))}%,${p.a/100})`);[...swatches.children].forEach((el,i)=>el.style.background=shades[i]);}persist();return;}
  if(e.target.id==='productSearch'){productSearch=e.target.value;const page=document.getElementById('catalogueGrid');if(page)page.innerHTML=productCards(productList());}
 });

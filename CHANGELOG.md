@@ -1,11 +1,19 @@
 # Changelog
 
-## Integrated pipeline revision
+## Real 3D face-studio revision
 
-- Replaced the separate VRM Avatar Maker popup/handoff with an in-app procedural 3D avatar studio.
-- Changed the journey to a required sequence: name, age, optional location, daily activity, avatar, skincare, makeup, complete.
-- Made skincare and makeup responses independently revisitable from the permanent menu.
-- Added default Bahasa Indonesia with English switch, light/dark theme and saved local progress.
-- Rebuilt navigation to fixed-height horizontal scrolling and added phone, tablet, desktop and large-screen breakpoints.
-- Added lightweight stylised avatar customisation and idle animation.
-- Kept real product packshot links, image attribution, local palette saving and PNG/WebM sharing.
+- Switched to the current HumanForge 0.9.0 SDK with the pinned v0.5.0 CC0 asset package.
+- Reworked makeup overlays to raycast onto the current morph-shaped face surface and use soft procedural colour stamps for eye, cheek and lip previews.
+- Added responsive live makeup colour and intensity controls directly beneath the 3D preview.
+- Disposes decal textures when preview modes change to reduce repeated-preview GPU memory use.
+
+- Replaced the procedural sphere-built character with HumanForge's MakeHuman/MPFB-derived CC0 human mesh and facial morph targets.
+- Added a face-first portrait-bust viewer inside the current page, with no iframe, popup or external avatar-maker tab.
+- Added morph-driven facial customisation controls for face/head shape, eyes, brows, nose, mouth, skin, hair and headwear.
+- Added diverse skin-family/tone options, multiple hair assets and hijab/al-amira headwear from the pinned HumanForge asset package.
+- Integrated the live 3D face into skincare and makeup quiz stages, with baseline, skincare-surface and makeup-decal preview modes.
+- Rebuilt the quiz as a question-first flow with the 3D face in the middle and multi-select answers where appropriate.
+- Expanded final Beauty Passport with skincare and makeup signatures, summary insights, expandable in-depth analysis and the same 3D face preview.
+- Added tone-preserving skincare texture/roughness simulation; the natural selected skin tone is not lightened.
+- Kept data local, Bahasa Indonesia default, English switch, light/dark theme, XP/badges, palette tools and share exports.
+- Documented the upstream SDK and CC0 asset licences in `THIRD_PARTY_ASSETS.md`.
